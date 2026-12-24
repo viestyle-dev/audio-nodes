@@ -9,15 +9,24 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import soundfile as sf
-
 from nonoha_core.data_type import PropertyDataType
-from nonoha_core.node import NodeDoc
+from nonoha_core.node import NodeDoc, PropertyDescription
 from nonoha_core.port import PortValue
 
-from .dsp._common import ANY, BOOL, F64, ChannelsNode, add_input, add_output, apply_numeric, frames_type
+from .dsp._common import (
+    ANY,
+    BOOL,
+    F64,
+    ChannelsNode,
+    add_input,
+    add_output,
+    apply_numeric,
+    frames_type,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +56,7 @@ class AudioFileWriteNode(ChannelsNode):
             },
         )
 
-    PROPERTIES = {
+    PROPERTIES: ClassVar[dict[str, PropertyDescription]] = {
         "file_path": {
             "description": "Output file path relative to the flow's data directory; the extension picks the format",
             "data_type": "str",
