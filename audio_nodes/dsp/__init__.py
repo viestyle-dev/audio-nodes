@@ -5,9 +5,11 @@ graph runs; the host decides how the resulting frames are played.
 """
 
 from .clock import AudioClockNode
+from .dynamics import CompressorNode
 from .generators import NoiseNode, OscillatorNode
 from .processors import EnvelopeNode, MixerNode, ModFilterNode, PannerNode, SoftClipNode
 from .reverb import ReverbNode
+from .room import RoomReverbNode
 from .spatial import SpatializerNode
 from .voices import PolyVoiceNode
 
@@ -23,4 +25,6 @@ NODES = {
     "PolyVoice": PolyVoiceNode,
     "Reverb": ReverbNode,
     "Spatializer": SpatializerNode,
+    "RoomReverb": RoomReverbNode,
+    "Compressor": CompressorNode,
 }
