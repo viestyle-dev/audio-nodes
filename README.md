@@ -51,6 +51,11 @@ This plugin provides specialized nodes for audio playback using sounddevice and 
   - Loading status output (NOT_LOADED, LOADING, LOADED)
   - Buffer reuse optimization for efficient memory usage
 
+- **AudioFileWrite**: Writes the frames a graph produces to an audio file
+  - `start` creates (or overwrites) the file; frames are written until `stop` or until `seconds` of audio have been written, then `done` is dispatched once
+  - The extension picks the format (WAV, FLAC, ...); `subtype` is FLOAT, PCM_16 or PCM_24
+  - No audio device is involved, so a graph can render faster than real time: give `AudioClock` a `prefill_blocks` that covers the length, and `start` renders the whole file
+
 - **AudioGain**: Gain stage with constant-slew glide (no clicks)
   - `gain` input port sets a target; the node glides toward it per sample
   - `ramp_seconds` property sets the slew rate (seconds per gain
@@ -174,6 +179,12 @@ the buffered audio drains (≈ `buffer_duration` seconds of latency).
 4. Send any value to `AudioClock.start`; when `primed` turns true, start playback (`play`)
 
 Put `Envelope`, `ModFilter`, `Panner`, `Mixer`, `Reverb` and `SoftClip` between the oscillator and the player to shape the sound.
+
+### Example: Rendering to a File
+
+1. Replace `AudioDevicePlayStream` with `AudioFileWrite` (set `file_path`, `channels`, `sample_rate` and `seconds`)
+2. Set `AudioClock.prefill_blocks` so that `block_size * prefill_blocks` covers `seconds * sample_rate`
+3. Send any value to `AudioFileWrite.start`, then to `AudioClock.start`; the file is written at once and `done` turns true
 
 ## Device Selection (`device_id`)
 
