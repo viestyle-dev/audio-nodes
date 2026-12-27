@@ -24,7 +24,7 @@ Issues     = "https://github.com/viestyle-dev/audio-nodes/issues"
 [dependency-groups]
 dev = [
     "pytest>=8.0",
-    "nonoha-core @ git+https://github.com/viestyle-dev/nonoha-core.git@v1.0.0",
+    "nonoha-core @ git+https://github.com/viestyle-dev/nonoha-core.git@v1.4.0",
 ]
 
 [tool.pytest.ini_options]

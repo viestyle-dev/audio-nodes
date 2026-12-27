@@ -31,9 +31,7 @@ from ._common import (
     add_output,
     apply_numeric,
     frames_type,
-    is_silence,
     last_value,
-    silence,
     steps,
 )
 
@@ -246,8 +244,8 @@ class MixerNode(BaseNode):
                 "(by default the last one): drive the sources in order with a "
                 "Sequence so that the flagged source is run last. Every value "
                 "must be connected and sent every block; a quiet source sends "
-                "zero frames that repeat one row (as a Zeros node sends), "
-                "which are not added and cost little. A value whose edge is "
+                "zero frames (as a Zeros node sends), added as any frames. "
+                "A value whose edge is "
                 "removed holds the input until it is connected again or "
                 "`inputs` is made smaller; to take a source out while the "
                 "others play, connect a Zeros (value_type f32[channels]) in "
@@ -291,17 +289,9 @@ class MixerNode(BaseNode):
 
     def _on_input(self, values: list[PortValue]):
         n = min(len(p) for p in values)
-        mix: np.ndarray | None = None
-        for p in values:
-            if is_silence(p):
-                continue  # a quiet source: nothing to add
-            if mix is None:
-                mix = np.array(p[:n], dtype=np.float32)  # a copy of the first sounding source
-            else:
-                mix += p[:n]
-        if mix is None:
-            self._out.dispatch([silence(n, self._channels)])
-            return
+        mix = np.array(values[0][:n], dtype=np.float32)  # a copy of the first source
+        for p in values[1:]:
+            mix += p[:n]
         if self._gain != 1.0:
             mix *= np.float32(self._gain)
         self._out.dispatch([mix])
