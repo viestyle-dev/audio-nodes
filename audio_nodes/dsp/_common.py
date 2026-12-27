@@ -35,27 +35,63 @@ def frames_type(channels: int) -> PortValueType:
 
 
 _ZERO_ROWS: dict[int, np.ndarray] = {}
+_SILENCE: dict[tuple[int, int], np.ndarray] = {}
+# ids of the frames known to be silence: silence's own arrays, and zero
+# frames from elsewhere (a Zeros node) found silent once. A Zeros node sends
+# the same array every block of one length, so it is checked once. Those
+# from elsewhere are kept alive in _SEEN (an id is never reused while in the
+# set) and dropped when there are many.
+_SILENT_IDS: set[int] = set()
+_SEEN: list[np.ndarray] = []
+_SEEN_MAX = 64
 
 
 def silence(n: int, channels: int) -> np.ndarray:
-    """Zero frames of shape (n, channels): a read-only view of one shared zero row."""
-    row = _ZERO_ROWS.get(channels)
-    if row is None:
-        row = np.zeros(channels, dtype=np.float32)
-        row.setflags(write=False)
-        _ZERO_ROWS[channels] = row
-    return np.broadcast_to(row, (n, channels))
+    """Zero frames of shape (n, channels): a read-only view of one shared zero row.
+
+    The view is kept per shape, so a quiet node sends the same array every
+    block (nothing is made per block) and ``is_silence`` knows it by identity.
+    """
+    s = _SILENCE.get((n, channels))
+    if s is None:
+        row = _ZERO_ROWS.get(channels)
+        if row is None:
+            row = np.zeros(channels, dtype=np.float32)
+            row.setflags(write=False)
+            _ZERO_ROWS[channels] = row
+        s = np.broadcast_to(row, (n, channels))
+        _SILENCE[(n, channels)] = s
+        _SILENT_IDS.add(id(s))
+    return s
 
 
 def is_silence(frames: np.ndarray) -> bool:
     """Whether ``frames`` are zero frames that repeat one row (``silence``, a ``Zeros`` node).
 
-    Every sample of such frames is its first row (stride 0 along the
-    samples), so they are silent exactly when that row is zero: checked in
-    O(channels). Zeros a node writes into its own buffer are not taken for
-    silence; they are added as any frames (the same sum).
+    Known arrays are found by identity. Other frames are silence when every
+    sample is the first row (stride 0 along the samples) and that row is
+    zero, as nonoha-core's ``Zeros`` sends: checked in O(channels) once per
+    array (a read-only row cannot change). Zeros a node writes into its own
+    buffer are not taken for silence; they are added as any frames (the
+    same sum).
     """
-    return len(frames) > 0 and frames.strides[0] == 0 and not frames[0].any()
+    if id(frames) in _SILENT_IDS:
+        return True
+    if frames.strides[0] or not len(frames) or frames[0].any():
+        return False
+    row = frames.base
+    if row is not None and not row.flags.writeable:  # its zeros cannot change: remember it
+        _remember(frames)
+    return True
+
+
+def _remember(frames: np.ndarray) -> None:
+    if len(_SEEN) >= _SEEN_MAX:  # drop the ones from elsewhere, keep silence's own
+        for seen in _SEEN:
+            _SILENT_IDS.discard(id(seen))
+        _SEEN.clear()
+    _SEEN.append(frames)
+    _SILENT_IDS.add(id(frames))
 
 
 def add_input(node: BaseNode, name: str, vtype: PortValueType, callback: PortCallback) -> StaticTypeInputPort:

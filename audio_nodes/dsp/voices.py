@@ -105,6 +105,7 @@ class PolyVoiceNode(BaseNode):
         self._rel_left = np.zeros(0, dtype=np.int64)
         self._rel_in_row = np.zeros((0, 0, _ROW), dtype=np.complex128)
         # Cached per block length n: (n, 0..n-1, row starts 0, _ROW, 2*_ROW, ...)
+        self._silence: np.ndarray | None = None  # silence(n, 2) of the last block length
         self._block: tuple[int, np.ndarray, np.ndarray] | None = None
         self._row_offsets = np.arange(_ROW, dtype=np.float64)
         self._mirror()
@@ -176,7 +177,9 @@ class PolyVoiceNode(BaseNode):
         if len(self._freq) or len(self._rel_freq):
             out = self._render(n)
         else:
-            out = silence(n, 2)
+            out = self._silence
+            if out is None or len(out) != n:
+                out = self._silence = silence(n, 2)
         self._out.dispatch([out])
         self._out_active.dispatch([np.array([len(self._freq)], dtype=np.int32)])
 

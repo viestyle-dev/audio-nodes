@@ -364,7 +364,25 @@ def test_is_silence_takes_zeros_that_repeat_one_row_only():
     assert not is_silence(np.zeros((BLOCK, 2), np.float32))  # zeros of one's own are added as any frames
     assert not is_silence(np.broadcast_to(np.full(2, 0.5, np.float32), (BLOCK, 2)))  # one row, not zero
     assert not is_silence(np.zeros((1, 2), np.float32))
-    assert not is_silence(silence(0, 2))
+    assert not is_silence(np.empty((0, 2), np.float32))
+
+
+def test_is_silence_checks_zeros_from_elsewhere_once_and_stays_bounded():
+    """A Zeros node sends the same read-only view every block: checked once, then known by identity; bounded."""
+    from audio_nodes.dsp import _common
+
+    row = np.zeros(2, np.float32)
+    row.setflags(write=False)
+    views = [np.broadcast_to(row, (n, 2)) for n in range(1, 200)]
+    for v in views:
+        assert is_silence(v) and is_silence(v)
+    assert len(_common._SEEN) <= _common._SEEN_MAX  # not one kept per array ever seen
+    assert is_silence(silence(BLOCK, 2))  # silence's own are never dropped
+    writable = np.zeros(2, np.float32)
+    v = np.broadcast_to(writable, (5, 2))
+    assert is_silence(v)
+    writable[0] = 1.0  # a row that can change is checked every time, never remembered
+    assert not is_silence(v)
 
 
 class _ZerosSource:
