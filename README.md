@@ -76,7 +76,7 @@ Audio flows between these nodes as `frames`: float32 arrays of shape `(samples, 
 - **Noise**: White, pink (-3 dB/oct) or brown (-6 dB/oct) noise
 - **ModFilter**: Low-, high- or band-pass biquad whose cutoff and Q follow their inputs. The filter state carries across blocks, so sweeps are continuous
 - **Panner**: Equal-power panner: places a mono signal between left (-1) and right (+1)
-- **Mixer**: Sums its inputs once every input has delivered the block, so the result does not depend on the order in which upstream branches run. A quiet source sends the shared silence, which the Mixer does not add
+- **Mixer**: Sums the audio of its sources. It has one input `in` with one value per source (`in.0`, `in.1`, ...; `inputs` sets how many), and fires as every nonoha input does: when the value with the dispatch flag arrives and every value holds one of this block. The flag is on the last value by default, so drive the sources in order with a `Sequence` and connect the source run last to the last value. A quiet source sends the shared silence, which the Mixer does not add. A value whose edge is removed holds the input (nothing stale is mixed) until it is connected again or `inputs` is made smaller
 - **Envelope**: ADSR envelope applied to audio (a VCA), driven by a `gate` input
 - **SoftClip**: tanh soft clipper: keeps a busy mix within -1..1 without hard clipping
 - **PolyVoice**: Polyphonic percussive voices (pluck, bell, chime). Each row of `notes` starts a voice that decays on its own; beyond `max_voices` the oldest voices are stolen
