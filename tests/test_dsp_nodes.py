@@ -14,8 +14,8 @@ from nonoha_core.node_registry import NodeRegistry
 import audio_nodes
 from audio_nodes.dsp import NODES
 from audio_nodes.dsp.clock import AudioClockNode
-from audio_nodes.dsp.generators import NoiseNode, OscillatorNode, SilenceNode
-from audio_nodes.dsp._common import is_silence
+from audio_nodes.dsp.generators import NoiseNode, OscillatorNode
+from audio_nodes.dsp._common import is_silence, silence
 from audio_nodes.dsp.processors import EnvelopeNode, MixerNode, ModFilterNode, PannerNode, SoftClipNode
 from audio_nodes.dsp.reverb import ReverbNode
 from audio_nodes.dsp.voices import PolyVoiceNode
@@ -254,8 +254,6 @@ def test_mixer_gain_input_replaces_the_gain_property():
 
 def test_mixer_skips_silent_inputs_and_passes_silence_on():
     """A quiet source sends the shared silence: the Mixer adds the others only, and sends silence when all are quiet."""
-    from audio_nodes.dsp._common import is_silence, silence
-
     a = np.full((5, 2), 0.25, np.float32)
     mixer = MixerNode("m")
     mixer.set_properties({"inputs": 3, "gain": 2.0})
@@ -266,15 +264,13 @@ def test_mixer_skips_silent_inputs_and_passes_silence_on():
     assert not is_silence(out[0])
     for i in range(3):
         feed(mixer, i, silence(5, 2))
-    assert out[1] is silence(5, 2)
+    assert out[1].shape == (5, 2) and is_silence(out[1])  # all quiet: silence of the block's length
     assert not out[1].flags.writeable
     assert not is_silence(np.zeros((5, 2), np.float32))  # zeros of one's own are added as any frames
 
 
 def test_mixer_adds_the_shared_silence_as_zeros_would_be():
     """Skipping the shared silence gives the same frames as adding zeros of one's own."""
-    from audio_nodes.dsp._common import silence
-
     rng = np.random.default_rng(0)
     blocks = [rng.standard_normal((7, 2)).astype(np.float32) for _ in range(4)]
     zeros, shared = MixerNode("z"), MixerNode("s")
@@ -351,32 +347,55 @@ def test_mixer_in_a_graph_mixes_each_block_once_in_step():
 
 
 
-def test_silence_sends_the_shared_silence_per_time_block():
-    node = SilenceNode("q")
-    out = collect(node.outputs["frames"])
-    node.inputs["time"].dispatch(clock_block())
-    node.inputs["time"].dispatch(clock_block(start=BLOCK))
-    assert len(out) == 2 and out[0].shape == (BLOCK, 2) and not out[0].any()
-    assert is_silence(out[0]) and out[0] is out[1]  # no allocation per block
-    node.set_properties({"channels": 1})
-    assert node.outputs["frames"].value_type_list[0].shape == (1,)
-    mono = collect(node.outputs["frames"])  # the port is new
-    node.inputs["time"].dispatch(clock_block())
-    assert mono[0].shape == (BLOCK, 1) and is_silence(mono[0])
+def test_silence_is_one_shared_zero_row_for_any_length():
+    """silence(n, c) costs no memory per frame or per block: every n looks at one read-only zero row."""
+    a, b = silence(BLOCK, 2), silence(7, 2)
+    assert a.shape == (BLOCK, 2) and b.shape == (7, 2) and a.dtype == np.float32
+    assert not a.any() and a.strides[0] == 0 and a.base is b.base
+    assert not a.flags.writeable
+    assert silence(5, 1).shape == (5, 1) and is_silence(silence(5, 1))
 
 
-def test_a_silence_in_place_of_a_source_keeps_the_mixer_firing_in_step():
-    """Taking a source out while it plays: its value gets a Silence, the others go on as if the source were quiet."""
+def test_is_silence_takes_zeros_that_repeat_one_row_only():
+    """What nonoha-core's Zeros sends (a broadcast view of a zero row) is silence; frames written by a node are not."""
+    zeros_node_value = np.broadcast_to(np.zeros(2, np.float32), (BLOCK, 2))
+    assert is_silence(zeros_node_value)
+    assert is_silence(silence(BLOCK, 2)[:10])  # a slice still repeats the row
+    assert not is_silence(np.zeros((BLOCK, 2), np.float32))  # zeros of one's own are added as any frames
+    assert not is_silence(np.broadcast_to(np.full(2, 0.5, np.float32), (BLOCK, 2)))  # one row, not zero
+    assert not is_silence(np.zeros((1, 2), np.float32))
+    assert not is_silence(silence(0, 2))
+
+
+class _ZerosSource:
+    """Sends what nonoha-core's Zeros node sends (f32[channels]): one zero row broadcast over the block."""
+
+    @staticmethod
+    def make(name: str, channels: int):
+        from nonoha_core.data_type import DataType, PortValueType
+        from nonoha_core.node import BaseNode
+        from nonoha_core.port import StaticTypeInputPort, StaticTypeOutputPort
+
+        node = BaseNode(name, "ZerosLike")
+        row = np.zeros(channels, np.float32)
+        out = StaticTypeOutputPort("zeros", [PortValueType(DataType.Float32, (channels,))])
+        dispatch = StaticTypeInputPort("dispatch", [PortValueType(DataType.Any)])
+        dispatch.subscribe(id(node), lambda v: out.dispatch([np.broadcast_to(row, (len(v[0]), channels))]))
+        node.inputs["dispatch"] = dispatch
+        node.outputs["zeros"] = out
+        return node
+
+
+def test_zeros_in_place_of_a_source_keeps_the_mixer_firing_in_step():
+    """Taking a source out while it plays: its value gets zeros, the others go on as if the source were quiet."""
     graph, mixer = _graph_with_sources(3)
     out = collect(mixer.outputs["frames"])
     s1, s2 = collect(graph.nodes["s1"].outputs["frames"]), collect(graph.nodes["s2"].outputs["frames"])
     graph.inputs["time"].dispatch(clock_block())
     graph.disconnect_nodes("s0", "frames", "mix", "in.0")
-    quiet = SilenceNode("quiet")
-    quiet.set_properties({"channels": 1})
-    graph.add_node(quiet)
-    graph.connect_nodes("seq", "out_0", "quiet", "time")
-    graph.connect_nodes("quiet", "frames", "mix", "in.0")
+    graph.add_node(_ZerosSource.make("quiet", 1))
+    graph.connect_nodes("seq", "out_0", "quiet", "dispatch")
+    graph.connect_nodes("quiet", "zeros", "mix", "in.0")
     for k in range(1, 4):
         graph.inputs["time"].dispatch(clock_block(start=k * BLOCK))
     assert len(out) == 4  # no block is lost

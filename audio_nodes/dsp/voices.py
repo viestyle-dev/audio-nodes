@@ -8,7 +8,7 @@ from nonoha_core.data_type import DataType, PortValueType, PropertyDataType
 from nonoha_core.node import BaseNode, NodeDoc
 from nonoha_core.port import PortValue
 
-from ._common import F64, SAMPLE_RATE_PROPERTY, add_input, add_output, apply_numeric, frames_type
+from ._common import F64, SAMPLE_RATE_PROPERTY, add_input, add_output, apply_numeric, frames_type, silence
 
 NOTES_TYPE = PortValueType(DataType.Float32, (-1, 3))
 
@@ -107,7 +107,6 @@ class PolyVoiceNode(BaseNode):
         # Cached per block length n: (n, 0..n-1, row starts 0, _ROW, 2*_ROW, ...)
         self._block: tuple[int, np.ndarray, np.ndarray] | None = None
         self._row_offsets = np.arange(_ROW, dtype=np.float64)
-        self._silence: np.ndarray | None = None  # cached read-only zeros
         self._mirror()
 
     def _mirror(self):
@@ -177,10 +176,7 @@ class PolyVoiceNode(BaseNode):
         if len(self._freq) or len(self._rel_freq):
             out = self._render(n)
         else:
-            out = self._silence
-            if out is None or len(out) != n:
-                out = self._silence = np.zeros((n, 2), dtype=np.float32)
-                out.setflags(write=False)
+            out = silence(n, 2)
         self._out.dispatch([out])
         self._out_active.dispatch([np.array([len(self._freq)], dtype=np.int32)])
 

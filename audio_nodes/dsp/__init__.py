@@ -6,7 +6,7 @@ graph runs; the host decides how the resulting frames are played.
 
 from .clock import AudioClockNode
 from .dynamics import CompressorNode
-from .generators import NoiseNode, OscillatorNode, SilenceNode
+from .generators import NoiseNode, OscillatorNode
 from .processors import EnvelopeNode, MixerNode, ModFilterNode, PannerNode, SoftClipNode
 from .reverb import ReverbNode
 from .room import RoomReverbNode
@@ -17,7 +17,6 @@ NODES = {
     "AudioClock": AudioClockNode,
     "Oscillator": OscillatorNode,
     "Noise": NoiseNode,
-    "Silence": SilenceNode,
     "ModFilter": ModFilterNode,
     "Panner": PannerNode,
     "Mixer": MixerNode,

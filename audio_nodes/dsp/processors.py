@@ -246,10 +246,12 @@ class MixerNode(BaseNode):
                 "(by default the last one): drive the sources in order with a "
                 "Sequence so that the flagged source is run last. Every value "
                 "must be connected and sent every block; a quiet source sends "
-                "the shared silence, which is not added and costs little. A "
-                "value whose edge is removed holds the input until it is "
-                "connected again or `inputs` is made smaller; to take a source "
-                "out while the others play, connect a Silence in its place."
+                "zero frames that repeat one row (as a Zeros node sends), "
+                "which are not added and cost little. A value whose edge is "
+                "removed holds the input until it is connected again or "
+                "`inputs` is made smaller; to take a source out while the "
+                "others play, connect a Zeros (value_type f32[channels]) in "
+                "its place."
             ),
             category="Audio",
             inputs={

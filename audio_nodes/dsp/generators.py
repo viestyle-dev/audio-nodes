@@ -1,17 +1,15 @@
-"""Oscillator, Noise and Silence — block generators driven by an AudioClock."""
+"""Oscillator and Noise — block generators driven by an AudioClock."""
 
 from __future__ import annotations
-
-from typing import ClassVar
 
 import numpy as np
 from scipy.signal import lfilter
 
 from nonoha_core.data_type import PropertyDataType
-from nonoha_core.node import BaseNode, NodeDoc, PropertyDescription, replace_node_output_port
-from nonoha_core.port import PortValue, StaticTypeOutputPort
+from nonoha_core.node import BaseNode, NodeDoc
+from nonoha_core.port import PortValue
 
-from ._common import F32, F64, Glide, add_input, add_output, apply_numeric, frames_type, last_value, silence
+from ._common import F32, F64, Glide, add_input, add_output, apply_numeric, frames_type, last_value
 
 _WAVEFORMS = ("sine", "triangle", "saw", "square")
 
@@ -207,54 +205,3 @@ class NoiseNode(BaseNode):
         if self.parent_graph is not None:
             self.parent_graph.notify_node_updated(self)
 
-
-class SilenceNode(BaseNode):
-    """Sends the shared silence: one block of zeros per time block in.
-
-    Put it where a source is taken out of a ``Mixer`` while it plays: connect
-    it to the removed source's value (and its ``time`` to the same step of the
-    ``Sequence``), and the Mixer goes on firing with the other sources in step.
-    The block is the shared read-only silence, so nothing is allocated and the
-    Mixer adds nothing for it.
-    """
-
-    @classmethod
-    def describe(cls, properties=None):
-        return NodeDoc(
-            description=(
-                "Silence: one block of zeros per time block in. Connect it in "
-                "place of a source you take out of a Mixer, so the Mixer keeps "
-                "firing with the others. Sends the shared silence (no allocation, "
-                "not added by the Mixer)."
-            ),
-            category="Audio",
-            inputs={"time": "Block clock (f64 per-sample time; only its length is used)"},
-            outputs={"frames": "Zero frames f32[channels]"},
-        )
-
-    PROPERTIES: ClassVar[dict[str, PropertyDescription]] = {
-        "channels": {"description": "Channel count of frames", "data_type": "i32", "default_value": 2},
-    }
-
-    def __init__(self, name: str):
-        super().__init__(name, "Silence")
-        add_input(self, "time", F64, self._on_time)
-        self._channels = int(self.properties["channels"])
-        self._out = add_output(self, "frames", frames_type(self._channels))
-
-    def _on_time(self, values: list[PortValue]):
-        n = len(values[0])
-        if n == 0:
-            return
-        self._out.dispatch([silence(n, self._channels)])
-
-    def set_properties(self, properties: dict[str, PropertyDataType]):
-        channels = max(1, int(properties.get("channels", self._channels)))
-        if channels != self._channels:
-            self._channels = channels
-            new_out = StaticTypeOutputPort("frames", [frames_type(channels)])
-            replace_node_output_port(self, self._out, new_out)
-            self._out = new_out
-        self.properties["channels"] = channels
-        if self.parent_graph is not None:
-            self.parent_graph.notify_node_updated(self)

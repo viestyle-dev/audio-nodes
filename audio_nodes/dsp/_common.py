@@ -8,10 +8,12 @@ Conventions (same as the device nodes):
   only its length; they keep their own phase so pitch changes never click.
 - Controls (frequency, cutoff, pan, ...) are f32 scalars. A node keeps the
   last control value and glides toward it within each block.
-- Silence: a node with nothing to play sends ``silence(n, channels)``, one
-  shared read-only block of zeros per shape. A Mixer skips such an input
-  without adding it (``is_silence``), and sends silence itself when every
-  input is silent, so a graph of many quiet sources costs little.
+- Silence: a node with nothing to play sends ``silence(n, channels)``: n
+  zero frames as a read-only broadcast view of one zero row (stride 0 along
+  the samples), the same form as nonoha-core's ``Zeros`` node sends. Any n
+  costs no memory. A Mixer skips such an input without adding it
+  (``is_silence``), and sends silence itself when every input is silent, so
+  a graph of many quiet sources costs little.
 """
 
 from __future__ import annotations
@@ -32,24 +34,28 @@ def frames_type(channels: int) -> PortValueType:
     return PortValueType(DataType.Float32, (channels,))
 
 
-_SILENCE: dict[tuple[int, int], np.ndarray] = {}
-_SILENT_IDS: set[int] = set()
+_ZERO_ROWS: dict[int, np.ndarray] = {}
 
 
 def silence(n: int, channels: int) -> np.ndarray:
-    """Shared read-only zero frames of shape (n, channels): what a quiet node sends."""
-    s = _SILENCE.get((n, channels))
-    if s is None:
-        s = np.zeros((n, channels), dtype=np.float32)
-        s.setflags(write=False)
-        _SILENCE[(n, channels)] = s
-        _SILENT_IDS.add(id(s))
-    return s
+    """Zero frames of shape (n, channels): a read-only view of one shared zero row."""
+    row = _ZERO_ROWS.get(channels)
+    if row is None:
+        row = np.zeros(channels, dtype=np.float32)
+        row.setflags(write=False)
+        _ZERO_ROWS[channels] = row
+    return np.broadcast_to(row, (n, channels))
 
 
 def is_silence(frames: np.ndarray) -> bool:
-    """Whether ``frames`` is one of the shared silent blocks of ``silence``."""
-    return id(frames) in _SILENT_IDS
+    """Whether ``frames`` are zero frames that repeat one row (``silence``, a ``Zeros`` node).
+
+    Every sample of such frames is its first row (stride 0 along the
+    samples), so they are silent exactly when that row is zero: checked in
+    O(channels). Zeros a node writes into its own buffer are not taken for
+    silence; they are added as any frames (the same sum).
+    """
+    return len(frames) > 0 and frames.strides[0] == 0 and not frames[0].any()
 
 
 def add_input(node: BaseNode, name: str, vtype: PortValueType, callback: PortCallback) -> StaticTypeInputPort:
