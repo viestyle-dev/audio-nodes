@@ -392,6 +392,24 @@ def test_silence_is_read_only_zero_frames():
         a[0, 0] = 1.0
 
 
+def test_silence_holds_one_frame_whatever_the_block_length():
+    """silence(n, c) is one zero frame shown as n frames (stride 0): its memory does not grow with n, its length is n."""
+    a, b = silence(BLOCK, 2), silence(7, 2)
+    assert len(a) == BLOCK and len(b) == 7
+    assert a.strides[0] == 0 and b.strides[0] == 0
+    assert np.shares_memory(a, b)  # the same one zero frame for every length
+
+
+def test_mixer_with_every_source_quiet_keeps_the_block_length():
+    """All quiet: the Mixer passes on zeros of the block's length, so the nodes after it still advance a block."""
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, silence(BLOCK, 2))
+    feed(mixer, 1, silence(BLOCK, 2))
+    assert len(out) == 1 and out[0].shape == (BLOCK, 2) and not out[0].any()
+
+
 def test_silence_is_what_the_zeros_node_sends():
     """silence and nonoha-core's Zeros node send the same frames: zeros of the block's shape, read-only."""
     zeros = ZerosNode("z")

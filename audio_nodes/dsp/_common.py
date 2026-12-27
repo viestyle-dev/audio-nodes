@@ -9,9 +9,9 @@ Conventions (same as the device nodes):
 - Controls (frequency, cutoff, pan, ...) are f32 scalars. A node keeps the
   last control value and glides toward it within each block.
 - Silence: a node with nothing to play sends zero frames it keeps
-  (``silence(n, channels)``, read-only, made again only when the block
-  length changes), as nonoha-core's ``Zeros`` node does. A Mixer adds them
-  as any frames.
+  (``silence(n, channels)``: one zero frame shown as n frames with stride 0,
+  read-only, made again only when the block length changes), as
+  nonoha-core's ``Zeros`` node does. A Mixer skips them.
 """
 
 from __future__ import annotations
@@ -32,11 +32,23 @@ def frames_type(channels: int) -> PortValueType:
     return PortValueType(DataType.Float32, (channels,))
 
 
+_ZERO_FRAMES: dict[int, np.ndarray] = {}
+
+
 def silence(n: int, channels: int) -> np.ndarray:
-    """Read-only zero frames of shape (n, channels), for a quiet node to keep and send every block of one length."""
-    frames = np.zeros((n, channels), np.float32)
-    frames.setflags(write=False)
-    return frames
+    """Zero frames of shape (n, channels): one zero frame shown as every frame.
+
+    The value is a read-only view with stride 0 along the frames
+    (``np.broadcast_to``), so it holds ``channels`` numbers whatever ``n`` is,
+    and its length still tells the block length to the nodes after it. A quiet
+    node keeps it and sends it every block of one length.
+    """
+    frame = _ZERO_FRAMES.get(channels)
+    if frame is None:
+        frame = np.zeros((1, channels), np.float32)
+        frame.setflags(write=False)
+        _ZERO_FRAMES[channels] = frame
+    return np.broadcast_to(frame, (n, channels))
 
 
 def add_input(node: BaseNode, name: str, vtype: PortValueType, callback: PortCallback) -> StaticTypeInputPort:
