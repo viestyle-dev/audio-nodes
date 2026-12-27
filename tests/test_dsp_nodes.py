@@ -284,6 +284,44 @@ def test_mixer_adds_silence_as_zeros_of_ones_own():
         np.testing.assert_array_equal(z, s)
 
 
+def test_mixer_broadcasts_a_value_of_one_frame_to_every_frame():
+    """(B, 2) + (1, 2) as np.add does: the one frame adds to each of the B frames, in either order."""
+    a = np.arange(10, dtype=np.float32).reshape(5, 2)
+    one = np.array([[0.5, -1.0]], np.float32)
+    for order in ((a, one), (one, a)):
+        mixer = MixerNode("m")
+        mixer.set_properties({"inputs": 2})
+        out = collect(mixer.outputs["frames"])
+        for i, v in enumerate(order):
+            feed(mixer, i, v)
+        np.testing.assert_array_equal(out[0], a + one)
+
+
+def test_mixer_skips_a_value_whose_one_frame_is_zero():
+    """A (1, 2) zero frame and a (B, 2) stride-0 view of one zero frame add nothing: the sum is the other source."""
+    a = np.full((5, 2), 0.25, np.float32)
+    zero_row = np.zeros((1, 2), np.float32)
+    view = np.broadcast_to(zero_row, (5, 2))
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3, "gain": 2.0})
+    out = collect(mixer.outputs["frames"])
+    for i, v in enumerate((zero_row, a, view)):
+        feed(mixer, i, v)
+    assert out[0].shape == (5, 2)
+    np.testing.assert_array_equal(out[0], a * 2.0)
+
+
+def test_mixer_passes_on_the_zeros_that_arrived_when_all_are_quiet():
+    """All quiet: the Mixer makes no zeros of its own and knows no length; it sends one of the zeros it got."""
+    zero_row = np.zeros((1, 2), np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3})
+    out = collect(mixer.outputs["frames"])
+    for i in range(3):
+        feed(mixer, i, zero_row)
+    assert out[0] is zero_row
+
+
 def test_mixer_keeps_no_value_past_its_dispatch():
     """A source reuses its buffer: what the Mixer sent does not change when the buffer is written again."""
     buf = np.full((3, 2), 1.0, np.float32)

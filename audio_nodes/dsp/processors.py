@@ -268,6 +268,7 @@ class MixerNode(BaseNode):
     def __init__(self, name: str):
         super().__init__(name, "Mixer")
         self._channels = int(self.properties["channels"])
+        self._zero_frame = bytes(4 * self._channels)  # one f32 frame of zeros, as bytes
         self._gain = float(self.properties["gain"])
         self._out = add_output(self, "frames", frames_type(self._channels))
         self._in = self._make_input(max(1, min(16, int(self.properties["inputs"]))))
@@ -288,10 +289,28 @@ class MixerNode(BaseNode):
         self._in = new
 
     def _on_input(self, values: list[PortValue]):
-        n = min(len(p) for p in values)
-        mix = np.array(values[0][:n], dtype=np.float32)  # a copy of the first source
-        for p in values[1:]:
-            mix += p[:n]
+        # The sum broadcasts as np.add does: a value of one frame, (1, channels),
+        # adds to every frame. A value whose one frame is zero (one row, or one
+        # row broadcast with stride 0) adds nothing: it is skipped after
+        # comparing the bytes of that one frame (`channels` numbers, about
+        # 30 ns; `any()` takes about 350 ns, nearly as long as adding a block),
+        # whatever the length of the block. The Mixer keeps no length: the
+        # length is that of the values that arrive.
+        zero_frame = self._zero_frame
+        mix: np.ndarray | None = None
+        for p in values:
+            n = len(p)
+            if n == 0 or ((n == 1 or p.strides[0] == 0) and p[0].tobytes() == zero_frame):
+                continue
+            if mix is None:
+                mix = np.array(p, dtype=np.float32)  # a copy: the value is valid during its dispatch only
+            elif n == 1 or n == len(mix):
+                mix += p
+            else:
+                mix = mix + p  # the first was one frame: the sum takes this one's length
+        if mix is None:
+            self._out.dispatch([values[0]])  # all quiet: one of the zeros that arrived, as it is
+            return
         if self._gain != 1.0:
             mix *= np.float32(self._gain)
         self._out.dispatch([mix])
@@ -306,6 +325,7 @@ class MixerNode(BaseNode):
         count = max(1, min(16, int(properties.get("inputs", self.properties["inputs"]))))
         if channels != self._channels:
             self._channels = channels
+            self._zero_frame = bytes(4 * channels)
             self.properties["channels"] = channels
             new_out = StaticTypeOutputPort("frames", [frames_type(channels)])
             replace_node_output_port(self, self._out, new_out)
