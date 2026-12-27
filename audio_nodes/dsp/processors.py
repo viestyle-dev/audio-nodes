@@ -343,12 +343,14 @@ class MixerNode(BaseNode):
             if is_silence(p):
                 continue
             m = min(n, len(p))
-            if mix is None:
-                if m == n:
-                    mix = np.array(p[:n], dtype=np.float32)  # copy of the first sounding input
-                    continue
-                mix = np.zeros((n, self._channels), dtype=np.float32)
-            mix[:m] += p[:m]
+            if mix is not None:
+                mix[:m] += p[:m]
+            elif m == n:
+                mix = np.array(p[:n], dtype=np.float32)  # copy of the first sounding input
+            else:  # the first sounding input is short: the rest of the block is silent
+                first = np.zeros((n, self._channels), dtype=np.float32)
+                first[:m] = p[:m]
+                mix = first
         self._filled = 0
         if mix is None:
             self._out.dispatch([silence(n, self._channels)])
