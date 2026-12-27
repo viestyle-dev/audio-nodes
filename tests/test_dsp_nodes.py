@@ -14,7 +14,8 @@ from nonoha_core.node_registry import NodeRegistry
 import audio_nodes
 from audio_nodes.dsp import NODES
 from audio_nodes.dsp.clock import AudioClockNode
-from audio_nodes.dsp.generators import NoiseNode, OscillatorNode
+from audio_nodes.dsp.generators import NoiseNode, OscillatorNode, SilenceNode
+from audio_nodes.dsp._common import is_silence
 from audio_nodes.dsp.processors import EnvelopeNode, MixerNode, ModFilterNode, PannerNode, SoftClipNode
 from audio_nodes.dsp.reverb import ReverbNode
 from audio_nodes.dsp.voices import PolyVoiceNode
@@ -347,6 +348,40 @@ def test_mixer_in_a_graph_mixes_each_block_once_in_step():
     for k in range(4):
         graph.inputs["time"].dispatch(clock_block(start=k * BLOCK))
     assert len(out) == 4 and all(len(o) == BLOCK for o in out)
+
+
+
+def test_silence_sends_the_shared_silence_per_time_block():
+    node = SilenceNode("q")
+    out = collect(node.outputs["frames"])
+    node.inputs["time"].dispatch(clock_block())
+    node.inputs["time"].dispatch(clock_block(start=BLOCK))
+    assert len(out) == 2 and out[0].shape == (BLOCK, 2) and not out[0].any()
+    assert is_silence(out[0]) and out[0] is out[1]  # no allocation per block
+    node.set_properties({"channels": 1})
+    assert node.outputs["frames"].value_type_list[0].shape == (1,)
+    mono = collect(node.outputs["frames"])  # the port is new
+    node.inputs["time"].dispatch(clock_block())
+    assert mono[0].shape == (BLOCK, 1) and is_silence(mono[0])
+
+
+def test_a_silence_in_place_of_a_source_keeps_the_mixer_firing_in_step():
+    """Taking a source out while it plays: its value gets a Silence, the others go on as if the source were quiet."""
+    graph, mixer = _graph_with_sources(3)
+    out = collect(mixer.outputs["frames"])
+    s1, s2 = collect(graph.nodes["s1"].outputs["frames"]), collect(graph.nodes["s2"].outputs["frames"])
+    graph.inputs["time"].dispatch(clock_block())
+    graph.disconnect_nodes("s0", "frames", "mix", "in.0")
+    quiet = SilenceNode("quiet")
+    quiet.set_properties({"channels": 1})
+    graph.add_node(quiet)
+    graph.connect_nodes("seq", "out_0", "quiet", "time")
+    graph.connect_nodes("quiet", "frames", "mix", "in.0")
+    for k in range(1, 4):
+        graph.inputs["time"].dispatch(clock_block(start=k * BLOCK))
+    assert len(out) == 4  # no block is lost
+    for k in range(1, 4):
+        np.testing.assert_allclose(out[k], s1[k] + s2[k], atol=1e-6)  # the others, in step
 
 
 # --- Envelope -------------------------------------------------------------------------

@@ -248,7 +248,8 @@ class MixerNode(BaseNode):
                 "must be connected and sent every block; a quiet source sends "
                 "the shared silence, which is not added and costs little. A "
                 "value whose edge is removed holds the input until it is "
-                "connected again or `inputs` is made smaller."
+                "connected again or `inputs` is made smaller; to take a source "
+                "out while the others play, connect a Silence in its place."
             ),
             category="Audio",
             inputs={
