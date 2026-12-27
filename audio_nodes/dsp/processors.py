@@ -239,7 +239,10 @@ class MixerNode(BaseNode):
             ),
             category="Audio",
             inputs={f"in{i}": f"Audio frames input {i}" for i in range(max(1, min(16, count)))}
-            | {"end": "AudioClock.end: the block is over; send the sum (used with mix_on_end)"},
+            | {
+                "end": "AudioClock.end: the block is over; send the sum (used with mix_on_end)",
+                "gain": "Output gain (linear); replaces the gain property from the next block",
+            },
             outputs={"frames": "Sum of the inputs x gain"},
         )
 
@@ -267,6 +270,7 @@ class MixerNode(BaseNode):
         self._out = add_output(self, "frames", frames_type(self._channels))
         self._resize_inputs(int(self.properties["inputs"]))
         add_input(self, "end", F64, self._on_end)
+        add_input(self, "gain", F32, self._on_gain)
 
     def _make_input(self, i: int) -> StaticTypeInputPort:
         port = StaticTypeInputPort(f"in{i}", [frames_type(self._channels)])
@@ -283,9 +287,10 @@ class MixerNode(BaseNode):
             del self.inputs[name]
         for i in range(current, count):
             self.inputs[f"in{i}"] = self._make_input(i)
-        end = self.inputs.pop("end", None)
-        if end is not None:
-            self.inputs["end"] = end  # keep 'end' below the frames inputs
+        for name in ("end", "gain"):  # keep these below the frames inputs
+            port = self.inputs.pop(name, None)
+            if port is not None:
+                self.inputs[name] = port
         self._pending = [None] * count
         self._filled = 0
         self.properties["inputs"] = count
@@ -326,6 +331,9 @@ class MixerNode(BaseNode):
         if self._gain != 1.0:
             mix *= np.float32(self._gain)
         self._out.dispatch([mix])
+
+    def _on_gain(self, values: list[PortValue]):
+        self.properties["gain"] = self._gain = float(last_value(values))
 
     def _on_end(self, values: list[PortValue]):
         """mix_on_end: the block of ``len(values[0])`` samples is over; send what arrived."""

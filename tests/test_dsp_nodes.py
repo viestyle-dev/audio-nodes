@@ -213,6 +213,27 @@ def test_mixer_waits_for_all_inputs_and_ignores_order():
     np.testing.assert_allclose(results[0], 0.75)
 
 
+def test_mixer_gain_input_replaces_the_gain_property():
+    """The gain input sets the output gain from the next block, both when waiting for all inputs and on 'end'."""
+    a = np.full((5, 2), 0.25, np.float32)
+    for on_end in (False, True):
+        mixer = MixerNode("m")
+        mixer.set_properties({"inputs": 1, "gain": 0.7, "mix_on_end": on_end})
+        out = collect(mixer.outputs["frames"])
+
+        def block():
+            mixer.inputs["in0"].dispatch([a])
+            mixer.inputs["end"].dispatch([np.zeros(5)])
+
+        block()
+        mixer.inputs["gain"].dispatch([np.array([2.0], np.float32)])
+        block()
+        assert len(out) == 2
+        np.testing.assert_allclose(out[0], 0.25 * 0.7, rtol=1e-6)
+        np.testing.assert_allclose(out[1], 0.5, rtol=1e-6)
+        assert mixer.properties["gain"] == 2.0
+
+
 def test_mixer_skips_silent_inputs_and_passes_silence_on():
     """A quiet source sends the shared silence: the Mixer adds the others only, and sends silence when all are quiet."""
     from audio_nodes.dsp._common import is_silence, silence
@@ -275,16 +296,16 @@ def test_mixer_on_end_gives_the_same_sum_as_waiting_for_all():
         np.testing.assert_array_equal(w, e)
 
 
-def test_mixer_keeps_end_below_the_frames_inputs():
+def test_mixer_keeps_end_and_gain_below_the_frames_inputs():
     mixer = MixerNode("m")
     mixer.set_properties({"inputs": 6})
 
     def shown() -> list[str]:
         return [k for k in mixer.inputs if not k.startswith("@")]  # '@' are the property inputs
 
-    assert shown()[-2:] == ["in5", "end"]
+    assert shown()[-3:] == ["in5", "end", "gain"]
     mixer.set_properties({"inputs": 2})
-    assert shown() == ["in0", "in1", "end"]
+    assert shown() == ["in0", "in1", "end", "gain"]
 
 
 def test_mixer_waiting_for_all_ignores_end():
