@@ -8,6 +8,10 @@ Conventions (same as the device nodes):
   only its length; they keep their own phase so pitch changes never click.
 - Controls (frequency, cutoff, pan, ...) are f32 scalars. A node keeps the
   last control value and glides toward it within each block.
+- Silence: a node with nothing to play sends ``silence(n, channels)``, one
+  shared read-only block of zeros per shape. A Mixer skips such an input
+  without adding it (``is_silence``), and sends silence itself when every
+  input is silent, so a graph of many quiet sources costs little.
 """
 
 from __future__ import annotations
@@ -26,6 +30,26 @@ ANY = PortValueType(DataType.Any)
 
 def frames_type(channels: int) -> PortValueType:
     return PortValueType(DataType.Float32, (channels,))
+
+
+_SILENCE: dict[tuple[int, int], np.ndarray] = {}
+_SILENT_IDS: set[int] = set()
+
+
+def silence(n: int, channels: int) -> np.ndarray:
+    """Shared read-only zero frames of shape (n, channels): what a quiet node sends."""
+    s = _SILENCE.get((n, channels))
+    if s is None:
+        s = np.zeros((n, channels), dtype=np.float32)
+        s.setflags(write=False)
+        _SILENCE[(n, channels)] = s
+        _SILENT_IDS.add(id(s))
+    return s
+
+
+def is_silence(frames: np.ndarray) -> bool:
+    """Whether ``frames`` is one of the shared silent blocks of ``silence``."""
+    return id(frames) in _SILENT_IDS
 
 
 def add_input(node: BaseNode, name: str, vtype: PortValueType, callback: PortCallback) -> StaticTypeInputPort:

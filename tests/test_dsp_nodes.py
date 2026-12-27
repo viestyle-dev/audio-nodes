@@ -200,6 +200,26 @@ def test_mixer_waits_for_all_inputs_and_ignores_order():
     np.testing.assert_allclose(results[0], 0.75)
 
 
+def test_mixer_skips_silent_inputs_and_passes_silence_on():
+    """A quiet source sends the shared silence: the Mixer adds the others only, and sends silence when all are quiet."""
+    from audio_nodes.dsp._common import is_silence, silence
+
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3, "gain": 2.0})
+    out = collect(mixer.outputs["frames"])
+    mixer.inputs["in0"].dispatch([silence(5, 2)])
+    mixer.inputs["in1"].dispatch([a])
+    mixer.inputs["in2"].dispatch([silence(5, 2)])
+    np.testing.assert_allclose(out[0], 0.5)
+    assert not is_silence(out[0])
+    for i in range(3):
+        mixer.inputs[f"in{i}"].dispatch([silence(5, 2)])
+    assert out[1] is silence(5, 2)
+    assert not out[1].flags.writeable
+    assert not is_silence(np.zeros((5, 2), np.float32))  # zeros of one's own are added as any frames
+
+
 def test_mixer_input_count_change():
     mixer = MixerNode("m")
     mixer.set_properties({"inputs": 3, "channels": 1})

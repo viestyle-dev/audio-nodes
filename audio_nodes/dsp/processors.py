@@ -25,7 +25,9 @@ from ._common import (
     add_output,
     apply_numeric,
     frames_type,
+    is_silence,
     last_value,
+    silence,
     steps,
 )
 
@@ -287,9 +289,14 @@ class MixerNode(BaseNode):
         # Every slot is filled here (_filled == len), so no element is None.
         ready: list[np.ndarray] = pending  # type: ignore
         n = min([len(p) for p in ready])
-        mix = np.array(ready[0][:n], dtype=np.float32)  # copy of the first input
-        for p in ready[1:]:
-            mix += p[:n]
+        mix: np.ndarray | None = None
+        for p in ready:
+            if is_silence(p):
+                continue  # a quiet source: nothing to add
+            if mix is None:
+                mix = np.array(p[:n], dtype=np.float32)  # copy of the first sounding input
+            else:
+                mix += p[:n]
         filled = 0
         for k, p in enumerate(ready):
             if len(p) > n:
@@ -298,6 +305,9 @@ class MixerNode(BaseNode):
             else:
                 pending[k] = None
         self._filled = filled
+        if mix is None:
+            self._out.dispatch([silence(n, self._channels)])
+            return
         if self._gain != 1.0:
             mix *= np.float32(self._gain)
         self._out.dispatch([mix])
