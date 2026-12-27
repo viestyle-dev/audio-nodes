@@ -82,6 +82,19 @@ def test_clock_prefill_then_demand():
     assert len(times) == 2
 
 
+
+def test_clock_sends_end_after_everything_driven_by_time_has_run():
+    """'end' carries the same block, after every subscriber of 'time' has returned."""
+    clock = AudioClockNode("c")
+    clock.set_properties({"block_size": 100, "prefill_blocks": 2, "blocks_per_demand": 1})
+    order: list[tuple[str, int]] = []
+    clock.outputs["time"].subscribe(1, lambda v: order.append(("time", len(v[0]))))
+    clock.outputs["end"].subscribe(2, lambda v: order.append(("end", len(v[0]))))
+    clock.outputs["time"].subscribe(3, lambda v: order.append(("time", len(v[0]))))  # subscribed after 'end'
+    clock.inputs["start"].dispatch([ANY])
+    clock.inputs["demand"].dispatch([ANY])
+    assert order == [("time", 200), ("time", 200), ("end", 200), ("time", 100), ("time", 100), ("end", 100)]
+
 # --- Oscillator / Noise --------------------------------------------------------------
 
 def test_oscillator_frequency_and_phase_continuity():
@@ -219,6 +232,68 @@ def test_mixer_skips_silent_inputs_and_passes_silence_on():
     assert not out[1].flags.writeable
     assert not is_silence(np.zeros((5, 2), np.float32))  # zeros of one's own are added as any frames
 
+
+
+def test_mixer_on_end_sums_what_arrived_and_quiet_inputs_send_nothing():
+    """mix_on_end: an input that sends nothing in a block is silent; the sum goes out on 'end'."""
+    from audio_nodes.dsp._common import silence
+
+    a = np.full((5, 2), 0.25, np.float32)
+    b = np.full((5, 2), 0.5, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3, "gain": 2.0, "mix_on_end": True})
+    out = collect(mixer.outputs["frames"])
+    mixer.inputs["in1"].dispatch([a])
+    assert out == []  # waits for 'end', not for in0 and in2
+    mixer.inputs["end"].dispatch(clock_block(5))
+    np.testing.assert_allclose(out[0], 0.5)
+    mixer.inputs["in2"].dispatch([b])
+    mixer.inputs["in0"].dispatch([silence(5, 2)])
+    mixer.inputs["end"].dispatch(clock_block(5))
+    np.testing.assert_allclose(out[1], 1.0)  # in1 sent nothing this block: not reused
+    mixer.inputs["end"].dispatch(clock_block(5))
+    assert out[2] is silence(5, 2)  # nothing arrived
+
+
+def test_mixer_on_end_gives_the_same_sum_as_waiting_for_all():
+    """A graph of quiet sources that send nothing mixes to the same frames as one where they send zeros."""
+    from audio_nodes.dsp._common import silence
+
+    rng = np.random.default_rng(0)
+    blocks = [rng.standard_normal((7, 2)).astype(np.float32) for _ in range(4)]
+    waiting, on_end = MixerNode("w"), MixerNode("e")
+    waiting.set_properties({"inputs": 3})
+    on_end.set_properties({"inputs": 3, "mix_on_end": True})
+    got_w, got_e = collect(waiting.outputs["frames"]), collect(on_end.outputs["frames"])
+    for x in blocks:
+        for i, v in enumerate((x, silence(7, 2), x * 0.5)):
+            waiting.inputs[f"in{i}"].dispatch([v])
+        on_end.inputs["in2"].dispatch([x * 0.5])  # the quiet in1 sends nothing
+        on_end.inputs["in0"].dispatch([x])
+        on_end.inputs["end"].dispatch(clock_block(7))
+    for w, e in zip(got_w, got_e, strict=True):
+        np.testing.assert_array_equal(w, e)
+
+
+def test_mixer_keeps_end_below_the_frames_inputs():
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 6})
+
+    def shown() -> list[str]:
+        return [k for k in mixer.inputs if not k.startswith("@")]  # '@' are the property inputs
+
+    assert shown()[-2:] == ["in5", "end"]
+    mixer.set_properties({"inputs": 2})
+    assert shown() == ["in0", "in1", "end"]
+
+
+def test_mixer_waiting_for_all_ignores_end():
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    mixer.inputs["in0"].dispatch([np.ones((3, 2), np.float32)])
+    mixer.inputs["end"].dispatch(clock_block(3))
+    assert out == []
 
 def test_mixer_input_count_change():
     mixer = MixerNode("m")

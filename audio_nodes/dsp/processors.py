@@ -18,6 +18,7 @@ from nonoha_core.port import PortValue, StaticTypeInputPort, StaticTypeOutputPor
 
 from ._common import (
     F32,
+    F64,
     SAMPLE_RATE_PROPERTY,
     ChannelsNode,
     Glide,
@@ -228,13 +229,17 @@ class MixerNode(BaseNode):
         count = int((properties or {}).get("inputs", cls.PROPERTIES["inputs"].get("default_value", 4)))
         return NodeDoc(
             description=(
-                "Sums in0..in{N-1}. Waits until every input has delivered "
-                "audio for the block, so the result does not depend on the "
-                "order in which upstream branches run. All inputs must be "
-                "connected."
+                "Sums in0..in{N-1}. By default it waits until every input has "
+                "delivered audio for the block, so the result does not depend "
+                "on the order in which upstream branches run; all inputs must "
+                "be connected and send every block. With mix_on_end, it sends "
+                "the sum of what arrived on each 'end' (wire AudioClock.end): "
+                "an input that sends nothing in a block is silent and costs "
+                "nothing."
             ),
             category="Audio",
-            inputs={f"in{i}": f"Audio frames input {i}" for i in range(max(1, min(16, count)))},
+            inputs={f"in{i}": f"Audio frames input {i}" for i in range(max(1, min(16, count)))}
+            | {"end": "AudioClock.end: the block is over; send the sum (used with mix_on_end)"},
             outputs={"frames": "Sum of the inputs x gain"},
         )
 
@@ -242,12 +247,18 @@ class MixerNode(BaseNode):
         "inputs": {"description": "Number of inputs (1-16)", "data_type": "i32", "default_value": 4},
         "gain": {"description": "Output gain", "data_type": "f64", "default_value": 1.0},
         "channels": {"description": "Channel count of all frames ports", "data_type": "i32", "default_value": 2},
+        "mix_on_end": {
+            "description": "Send the sum on each 'end' instead of waiting for every input: an input that sends nothing is silent",
+            "data_type": "bool",
+            "default_value": False,
+        },
     }
 
     def __init__(self, name: str):
         super().__init__(name, "Mixer")
         self._channels = int(self.properties["channels"])
         self._gain = float(self.properties["gain"])
+        self._on_end_mode = bool(self.properties["mix_on_end"])
         # Inputs of the current block. They are referenced, not copied: every
         # branch is driven by the same clock dispatch, so upstream nodes do
         # not produce the next block before this one is mixed.
@@ -255,6 +266,7 @@ class MixerNode(BaseNode):
         self._filled = 0
         self._out = add_output(self, "frames", frames_type(self._channels))
         self._resize_inputs(int(self.properties["inputs"]))
+        add_input(self, "end", F64, self._on_end)
 
     def _make_input(self, i: int) -> StaticTypeInputPort:
         port = StaticTypeInputPort(f"in{i}", [frames_type(self._channels)])
@@ -271,6 +283,9 @@ class MixerNode(BaseNode):
             del self.inputs[name]
         for i in range(current, count):
             self.inputs[f"in{i}"] = self._make_input(i)
+        end = self.inputs.pop("end", None)
+        if end is not None:
+            self.inputs["end"] = end  # keep 'end' below the frames inputs
         self._pending = [None] * count
         self._filled = 0
         self.properties["inputs"] = count
@@ -283,7 +298,7 @@ class MixerNode(BaseNode):
             self._filled += 1
         else:  # a second block before the others: keep it contiguous
             pending[i] = np.concatenate((prev, values[0]))
-        if self._filled < len(pending):
+        if self._on_end_mode or self._filled < len(pending):
             return
 
         # Every slot is filled here (_filled == len), so no element is None.
@@ -312,9 +327,43 @@ class MixerNode(BaseNode):
             mix *= np.float32(self._gain)
         self._out.dispatch([mix])
 
+    def _on_end(self, values: list[PortValue]):
+        """mix_on_end: the block of ``len(values[0])`` samples is over; send what arrived."""
+        if not self._on_end_mode:
+            return
+        n = len(values[0])
+        if n == 0:
+            return
+        pending = self._pending
+        mix: np.ndarray | None = None
+        for k, p in enumerate(pending):
+            if p is None:
+                continue  # sent nothing in this block: silent
+            pending[k] = None
+            if is_silence(p):
+                continue
+            m = min(n, len(p))
+            if mix is None:
+                if m == n:
+                    mix = np.array(p[:n], dtype=np.float32)  # copy of the first sounding input
+                    continue
+                mix = np.zeros((n, self._channels), dtype=np.float32)
+            mix[:m] += p[:m]
+        self._filled = 0
+        if mix is None:
+            self._out.dispatch([silence(n, self._channels)])
+            return
+        if self._gain != 1.0:
+            mix *= np.float32(self._gain)
+        self._out.dispatch([mix])
+
     def set_properties(self, properties: dict[str, PropertyDataType]):
         if "gain" in properties:
             self.properties["gain"] = self._gain = float(properties["gain"])
+        if "mix_on_end" in properties:
+            self.properties["mix_on_end"] = self._on_end_mode = bool(properties["mix_on_end"])
+            self._pending = [None] * len(self._pending)
+            self._filled = 0
         channels = int(properties.get("channels", self._channels))
         if channels != self._channels:
             # Frames ports of every input change type: drop them all and

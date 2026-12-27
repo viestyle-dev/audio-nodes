@@ -38,6 +38,7 @@ class AudioClockNode(BaseNode):
             outputs={
                 "time": "Per-sample time in seconds, one dispatch per request",
                 "primed": "True once the prefill has been emitted (e.g. to start playback)",
+                "end": "The same time again, once everything driven by 'time' has run: the block is over (Mixer with mix_on_end sends its sum)",
             },
         )
 
@@ -55,6 +56,7 @@ class AudioClockNode(BaseNode):
         add_input(self, "stop", ANY, self._on_stop)
         self._out_time = add_output(self, "time", F64)
         self._out_primed = add_output(self, "primed", BOOL)
+        self._out_end = add_output(self, "end", F64)
         self._sample_index = 0
         self._running = False
         self._primed = np.array([True])
@@ -77,6 +79,8 @@ class AudioClockNode(BaseNode):
         t *= self._inv_sr
         self._sample_index = start + n
         self._out_time.dispatch([t])
+        # Dispatch is synchronous: every node driven by 'time' has run by now.
+        self._out_end.dispatch([t])
 
     def _on_start(self, values: list[PortValue]):
         self._sample_index = 0

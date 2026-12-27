@@ -69,14 +69,14 @@ This plugin provides specialized nodes for audio playback using sounddevice and 
 
 Audio flows between these nodes as `frames`: float32 arrays of shape `(samples, channels)`, one block per dispatch. `AudioClock` drives them with blocks of per-sample time (float64, in seconds).
 
-- **AudioClock**: Demand-driven block clock
+- **AudioClock**: Demand-driven block clock. After each `time` block it sends `end`, once every node driven by that block has run
   - `start` emits `prefill_blocks` blocks to fill the player's buffer; each `demand` (e.g. from `AudioDevicePlayStream`'s `buffer_low`) emits `blocks_per_demand` more
   - Nothing runs on a timer, so generation follows playback and never runs ahead or falls behind
 - **Oscillator**: Sine, triangle, saw or square (saw and square are band-limited). It keeps its own phase, so frequency changes glide without clicks
 - **Noise**: White, pink (-3 dB/oct) or brown (-6 dB/oct) noise
 - **ModFilter**: Low-, high- or band-pass biquad whose cutoff and Q follow their inputs. The filter state carries across blocks, so sweeps are continuous
 - **Panner**: Equal-power panner: places a mono signal between left (-1) and right (+1)
-- **Mixer**: Sums its inputs once every input has delivered the block, so the result does not depend on the order in which upstream branches run
+- **Mixer**: Sums its inputs once every input has delivered the block, so the result does not depend on the order in which upstream branches run. With `mix_on_end`, it instead sends the sum of whatever arrived on each `end` from AudioClock, so a quiet source can send nothing at all
 - **Envelope**: ADSR envelope applied to audio (a VCA), driven by a `gate` input
 - **SoftClip**: tanh soft clipper: keeps a busy mix within -1..1 without hard clipping
 - **PolyVoice**: Polyphonic percussive voices (pluck, bell, chime). Each row of `notes` starts a voice that decays on its own; beyond `max_voices` the oldest voices are stolen
