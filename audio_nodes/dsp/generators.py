@@ -204,3 +204,4 @@ class NoiseNode(BaseNode):
             self._rng = np.random.default_rng(seed if seed else None)
         if self.parent_graph is not None:
             self.parent_graph.notify_node_updated(self)
+

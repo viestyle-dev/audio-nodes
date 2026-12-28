@@ -10,11 +10,13 @@ import pytest
 
 from nonoha_core._testing import assert_all_ports_documented
 from nonoha_core.node_registry import NodeRegistry
+from nonoha_core.nodes.value_nodes import EmptyValueNode, ZerosNode
 
 import audio_nodes
 from audio_nodes.dsp import NODES
 from audio_nodes.dsp.clock import AudioClockNode
 from audio_nodes.dsp.generators import NoiseNode, OscillatorNode
+from audio_nodes.dsp._common import silence
 from audio_nodes.dsp.processors import EnvelopeNode, MixerNode, ModFilterNode, PannerNode, SoftClipNode
 from audio_nodes.dsp.reverb import ReverbNode
 from audio_nodes.dsp.voices import PolyVoiceNode
@@ -81,6 +83,18 @@ def test_clock_prefill_then_demand():
     clock.inputs["demand"].dispatch([ANY])
     assert len(times) == 2
 
+
+
+def test_clock_sends_one_time_block_per_request_and_no_end():
+    """A block is one 'time' value: what a block is over is known from the values that arrive, not from a second signal."""
+    clock = AudioClockNode("c")
+    clock.set_properties({"block_size": 100, "prefill_blocks": 2, "blocks_per_demand": 1})
+    sizes: list[int] = []
+    clock.outputs["time"].subscribe(1, lambda v: sizes.append(len(v[0])))
+    clock.inputs["start"].dispatch([ANY])
+    clock.inputs["demand"].dispatch([ANY])
+    assert sizes == [200, 100]
+    assert set(clock.outputs) == {"time", "primed"}
 
 # --- Oscillator / Noise --------------------------------------------------------------
 
@@ -184,28 +198,361 @@ def test_soft_clip_bounds():
 
 # --- Mixer ------------------------------------------------------------------------------
 
-def test_mixer_waits_for_all_inputs_and_ignores_order():
+def feed(mixer, i, block):
+    """What an edge into the value ``in.i`` does."""
+    mixer.inputs["in"].receive_value_with_index(i, [block])
+
+
+def test_mixer_has_one_input_with_a_value_per_source_and_the_flag_on_the_last():
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3, "channels": 1})
+    port = mixer.inputs["in"]
+    assert len(port.value_type_list) == 3 and port.value_type_list[0].shape == (1,)
+    assert port.dispatch_flags == [False, False, True]
+    assert [k for k in mixer.inputs if not k.startswith("@")] == ["in", "gain"]
+
+
+def test_mixer_fires_when_the_flagged_source_arrives_with_every_value():
     a = np.full((5, 2), 0.25, np.float32)
     b = np.full((5, 2), 0.5, np.float32)
-    results = []
-    for order in ((0, 1), (1, 0)):
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, a)
+    assert out == []  # the flag is on in.1
+    feed(mixer, 1, b)
+    np.testing.assert_allclose(out[0], 0.75)
+
+
+def test_mixer_waits_for_a_value_that_has_not_arrived():
+    """The flagged source alone does not fire the input: every value must hold one."""
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, np.ones((3, 2), np.float32))
+    feed(mixer, 2, np.ones((3, 2), np.float32))
+    assert out == []  # in.1 has not arrived
+    feed(mixer, 1, np.ones((3, 2), np.float32))
+    assert out == []  # not flagged: it waits for the next round of the last source
+    feed(mixer, 2, np.ones((3, 2), np.float32))
+    np.testing.assert_allclose(out[0], 3.0)
+
+
+def test_mixer_gain_input_replaces_the_gain_property():
+    """The gain input sets the output gain from the next block."""
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 1, "gain": 0.7})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, a)
+    mixer.inputs["gain"].dispatch([np.array([2.0], np.float32)])
+    feed(mixer, 0, a)
+    assert len(out) == 2
+    np.testing.assert_allclose(out[0], 0.25 * 0.7, rtol=1e-6)
+    np.testing.assert_allclose(out[1], 0.5, rtol=1e-6)
+    assert mixer.properties["gain"] == 2.0
+
+
+def test_mixer_adds_silent_inputs_and_passes_silence_on():
+    """A quiet source sends zero frames: the sum is the others, and zeros of the block's length when all are quiet."""
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3, "gain": 2.0})
+    out = collect(mixer.outputs["frames"])
+    for i, v in enumerate((silence(5, 2), a, silence(5, 2))):
+        feed(mixer, i, v)
+    np.testing.assert_allclose(out[0], 0.5)
+    for i in range(3):
+        feed(mixer, i, silence(5, 2))
+    assert out[1].shape == (5, 2) and out[1].dtype == np.float32 and not out[1].any()
+
+
+def test_mixer_adds_silence_as_zeros_of_ones_own():
+    """A quiet node's kept silence gives the same frames as zeros made each block."""
+    rng = np.random.default_rng(0)
+    blocks = [rng.standard_normal((7, 2)).astype(np.float32) for _ in range(4)]
+    zeros, shared = MixerNode("z"), MixerNode("s")
+    zeros.set_properties({"inputs": 3})
+    shared.set_properties({"inputs": 3})
+    got_z, got_s = collect(zeros.outputs["frames"]), collect(shared.outputs["frames"])
+    for x in blocks:
+        for i, v in enumerate((x, np.zeros((7, 2), np.float32), x * 0.5)):
+            feed(zeros, i, v)
+        for i, v in enumerate((x, silence(7, 2), x * 0.5)):
+            feed(shared, i, v)
+    for z, s in zip(got_z, got_s, strict=True):
+        np.testing.assert_array_equal(z, s)
+
+
+def test_mixer_broadcasts_a_value_of_one_frame_to_every_frame():
+    """(B, 2) + (1, 2) as np.add does: the one frame adds to each of the B frames, in either order."""
+    a = np.arange(10, dtype=np.float32).reshape(5, 2)
+    one = np.array([[0.5, -1.0]], np.float32)
+    for order in ((a, one), (one, a)):
         mixer = MixerNode("m")
         mixer.set_properties({"inputs": 2})
         out = collect(mixer.outputs["frames"])
-        mixer.inputs[f"in{order[0]}"].dispatch([(a, b)[order[0]]])
-        assert out == []  # still waiting for the other input
-        mixer.inputs[f"in{order[1]}"].dispatch([(a, b)[order[1]]])
-        results.append(out[0])
-    np.testing.assert_array_equal(results[0], results[1])
-    np.testing.assert_allclose(results[0], 0.75)
+        for i, v in enumerate(order):
+            feed(mixer, i, v)
+        np.testing.assert_array_equal(out[0], a + one)
 
 
-def test_mixer_input_count_change():
+def test_mixer_skips_a_value_whose_one_frame_is_zero():
+    """A (1, 2) zero frame and a (B, 2) stride-0 view of one zero frame add nothing: the sum is the other source."""
+    a = np.full((5, 2), 0.25, np.float32)
+    zero_row = np.zeros((1, 2), np.float32)
+    view = np.broadcast_to(zero_row, (5, 2))
     mixer = MixerNode("m")
-    mixer.set_properties({"inputs": 3, "channels": 1})
-    assert set(n for n in mixer.inputs if n.startswith("in")) == {"in0", "in1", "in2"}
-    assert mixer.inputs["in0"].value_type_list[0].shape == (1,)
+    mixer.set_properties({"inputs": 3, "gain": 2.0})
+    out = collect(mixer.outputs["frames"])
+    for i, v in enumerate((zero_row, a, view)):
+        feed(mixer, i, v)
+    assert out[0].shape == (5, 2)
+    np.testing.assert_array_equal(out[0], a * 2.0)
 
+
+def test_mixer_passes_on_the_zeros_that_arrived_when_all_are_quiet():
+    """All quiet: the Mixer makes no zeros of its own and knows no length; it sends one of the zeros it got."""
+    zero_row = np.zeros((1, 2), np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3})
+    out = collect(mixer.outputs["frames"])
+    for i in range(3):
+        feed(mixer, i, zero_row)
+    assert out[0] is zero_row
+
+
+def test_mixer_keeps_no_value_past_its_dispatch():
+    """A source reuses its buffer: what the Mixer sent does not change when the buffer is written again."""
+    buf = np.full((3, 2), 1.0, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, buf)
+    feed(mixer, 1, buf)
+    buf[:] = 9.0
+    np.testing.assert_allclose(out[0], 2.0)
+
+
+def test_mixer_input_count_change_keeps_the_flag_on_the_last():
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 6})
+    assert mixer.inputs["in"].dispatch_flags == [False] * 5 + [True]
+    mixer.set_properties({"inputs": 2})
+    assert mixer.inputs["in"].dispatch_flags == [False, True]
+    assert [k for k in mixer.inputs if not k.startswith("@")] == ["in", "gain"]
+    mixer.set_properties({"channels": 1})
+    assert mixer.inputs["in"].value_type_list[0].shape == (1,)
+    assert len(mixer.inputs["in"].value_type_list) == 2
+
+
+def _graph_with_sources(count: int):
+    """count sources driven in order by a Sequence from one clock input, into the Mixer's one input."""
+    from nonoha_core.data_type import DataType, PortValueType
+    from nonoha_core.node import BaseNodeGraph
+    from nonoha_core.nodes.flow_control_nodes import SequenceNode
+    from nonoha_core.port import StaticTypeInputPort
+
+    graph = BaseNodeGraph("g", {})
+    graph.add_input_port(StaticTypeInputPort("time", [PortValueType(DataType.Float64)]))
+    seq = SequenceNode("seq")
+    seq.set_properties({"count": count, "value_type_list": "f64"})
+    graph.add_node(seq)
+    graph.connect_input_to_node("time", "seq", "in")
+    sources = []
+    for i in range(count):
+        osc = OscillatorNode(f"s{i}")
+        osc.set_properties({"frequency": 110.0 * (i + 1), "amplitude": 0.2, "sample_rate": SR})
+        graph.add_node(osc)
+        graph.connect_nodes("seq", f"out_{i}", f"s{i}", "time")
+        sources.append(osc)
+    mixer = MixerNode("mix")
+    mixer.set_properties({"inputs": count, "channels": 1})
+    graph.add_node(mixer)
+    for i in range(count):
+        graph.connect_nodes(f"s{i}", "frames", "mix", f"in.{i}")
+    return graph, mixer
+
+
+def test_mixer_in_a_graph_mixes_each_block_once_in_step():
+    graph, mixer = _graph_with_sources(3)
+    out = collect(mixer.outputs["frames"])
+    for k in range(4):
+        graph.inputs["time"].dispatch(clock_block(start=k * BLOCK))
+    assert len(out) == 4 and all(len(o) == BLOCK for o in out)
+
+
+
+def test_silence_is_read_only_zero_frames():
+    """silence(n, c): zero frames a quiet node keeps and sends every block of one length; nobody can write them."""
+    a, b = silence(BLOCK, 2), silence(5, 1)
+    assert a.shape == (BLOCK, 2) and b.shape == (5, 1) and a.dtype == np.float32
+    assert not a.any() and not a.flags.writeable
+    with pytest.raises(ValueError):
+        a[0, 0] = 1.0
+
+
+def test_silence_holds_one_frame_whatever_the_block_length():
+    """silence(n, c) is one zero frame shown as n frames (stride 0): its memory does not grow with n, its length is n."""
+    a, b = silence(BLOCK, 2), silence(7, 2)
+    assert len(a) == BLOCK and len(b) == 7
+    assert a.strides[0] == 0 and b.strides[0] == 0
+    assert np.shares_memory(a, b)  # the same one zero frame for every length
+
+
+def test_mixer_with_every_source_quiet_keeps_the_block_length():
+    """All quiet: the Mixer passes on zeros of the block's length, so the nodes after it still advance a block."""
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, silence(BLOCK, 2))
+    feed(mixer, 1, silence(BLOCK, 2))
+    assert len(out) == 1 and out[0].shape == (BLOCK, 2) and not out[0].any()
+
+
+def test_silence_is_what_the_zeros_node_sends():
+    """silence and nonoha-core's Zeros node send the same frames: zeros of the block's shape, read-only."""
+    zeros = ZerosNode("z")
+    zeros.set_properties({"value_type": "f32[2]"})
+    got = collect(zeros.outputs["zeros"])
+    zeros.inputs["dispatch"].dispatch(clock_block())
+    np.testing.assert_array_equal(got[0], silence(BLOCK, 2))
+    assert got[0].dtype == np.float32 and not got[0].flags.writeable
+
+
+def test_mixer_adds_what_the_zeros_node_sends():
+    """A Zeros node's value goes into the Mixer like a quiet source: the sum is the others alone, all Zeros is zeros."""
+    zeros = ZerosNode("z")
+    zeros.set_properties({"value_type": "f32[2]"})
+    got = collect(zeros.outputs["zeros"])
+    zeros.inputs["dispatch"].dispatch(clock_block(5))
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, got[0])
+    feed(mixer, 1, a)
+    np.testing.assert_array_equal(out[0], a)
+    feed(mixer, 0, got[0])
+    feed(mixer, 1, got[0])
+    assert out[1].shape == (5, 2) and not out[1].any()
+
+
+def test_zeros_in_place_of_a_source_keeps_the_mixer_firing_in_step():
+    """Taking a source out while it plays: its value gets zeros, the others go on as if the source were quiet."""
+    graph, mixer = _graph_with_sources(3)
+    out = collect(mixer.outputs["frames"])
+    s1, s2 = collect(graph.nodes["s1"].outputs["frames"]), collect(graph.nodes["s2"].outputs["frames"])
+    graph.inputs["time"].dispatch(clock_block())
+    graph.disconnect_nodes("s0", "frames", "mix", "in.0")
+    quiet = ZerosNode("quiet")
+    quiet.set_properties({"value_type": "f32[1]"})
+    graph.add_node(quiet)
+    graph.connect_nodes("seq", "out_0", "quiet", "dispatch")
+    graph.connect_nodes("quiet", "zeros", "mix", "in.0")
+    for k in range(1, 4):
+        graph.inputs["time"].dispatch(clock_block(start=k * BLOCK))
+    assert len(out) == 4  # no block is lost
+    for k in range(1, 4):
+        np.testing.assert_allclose(out[k], s1[k] + s2[k], atol=1e-6)  # the others, in step
+
+
+
+def test_mixer_skips_a_value_of_no_frames():
+    """An EmptyValue's value (0, channels) adds nothing: the sum is the others, with their length."""
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, np.empty((0, 2), np.float32))
+    feed(mixer, 1, a)
+    assert out[0].shape == (5, 2)
+    np.testing.assert_array_equal(out[0], a)
+
+
+def test_mixer_skips_the_one_zero_row_zeros_sends_at_activation():
+    """Zeros sends one read-only zero row (1, channels) at activation (nonoha-core, dispatch_on_init); the Mixer skips it."""
+    row = np.zeros((1, 2), np.float32)
+    row.setflags(write=False)
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, row)
+    feed(mixer, 1, a)
+    np.testing.assert_array_equal(out[0], a)
+    assert out[0] is not a  # a copy: the value is valid during its dispatch only
+
+
+def test_mixer_skips_what_an_activated_zeros_node_sends():
+    """A real Zeros node, activated (nonoha-core dispatch_on_init), feeds the Mixer its one zero row: skipped."""
+    zeros = ZerosNode("z")
+    zeros.set_properties({"value_type": "f32[2]"})
+    got = collect(zeros.outputs["zeros"])
+    zeros._do_activate()  # pyright: ignore[reportPrivateUsage] -- the engine's activation step, as core's own tests do
+    assert len(got) == 1 and got[0].shape == (1, 2) and not got[0].any() and not got[0].flags.writeable
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, got[0])
+    feed(mixer, 1, a)
+    np.testing.assert_array_equal(out[0], a)
+    feed(mixer, 0, got[0])
+    feed(mixer, 1, got[0])
+    assert out[1].shape == (1, 2) and not out[1].any()  # all quiet: the zeros pass on
+
+
+def test_mixer_with_empty_and_zeros_only_sends_the_zeros_with_frames():
+    """All quiet, one of them empty: the Mixer sends the zeros that have the block's frames, not the empty value."""
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, np.empty((0, 2), np.float32))
+    feed(mixer, 1, np.zeros((1, 2), np.float32))
+    feed(mixer, 2, silence(BLOCK, 2))
+    assert len(out) == 1 and out[0].shape == (BLOCK, 2) and not out[0].any()
+
+
+def _swap_in_empty_value(graph, source: str, slot: int):
+    """Take a source out while it plays: connect an EmptyValue to its value first, then remove its edge."""
+    empty = EmptyValueNode("empty")
+    empty.set_properties({"value_type": "f32[1]"})
+    graph.add_node(empty)
+    graph.disconnect_nodes(source, "frames", "mix", f"in.{slot}")
+    graph.connect_nodes("empty", "value", "mix", f"in.{slot}")
+
+
+def test_empty_value_in_place_of_a_source_keeps_the_mixer_firing_in_step():
+    """The EmptyValue sends once; its slot has no flag, so the Mixer fires every block with the others alone."""
+    graph, mixer = _graph_with_sources(3)
+    out = collect(mixer.outputs["frames"])
+    s1, s2 = collect(graph.nodes["s1"].outputs["frames"]), collect(graph.nodes["s2"].outputs["frames"])
+    graph.inputs["time"].dispatch(clock_block())
+    _swap_in_empty_value(graph, "s0", 0)
+    for k in range(1, 5):
+        graph.inputs["time"].dispatch(clock_block(start=k * BLOCK))
+    assert len(out) == 5  # no block is lost, none is doubled
+    for k in range(1, 5):
+        assert out[k].shape == (BLOCK, 1)
+        np.testing.assert_allclose(out[k], s1[k] + s2[k], atol=1e-6)
+
+
+def test_a_source_put_back_after_an_empty_value_is_in_step():
+    """Putting the source back: its next block is added with the others' block of the same time."""
+    graph, mixer = _graph_with_sources(3)
+    out = collect(mixer.outputs["frames"])
+    srcs = [collect(graph.nodes[f"s{i}"].outputs["frames"]) for i in range(3)]
+    graph.inputs["time"].dispatch(clock_block())
+    _swap_in_empty_value(graph, "s0", 0)
+    graph.inputs["time"].dispatch(clock_block(start=BLOCK))
+    graph.disconnect_nodes("empty", "value", "mix", "in.0")
+    graph.connect_nodes("s0", "frames", "mix", "in.0")
+    for k in range(2, 5):
+        graph.inputs["time"].dispatch(clock_block(start=k * BLOCK))
+    assert len(out) == 5  # the reconnect fills in.0 (no flag) and fires nothing; one sum per block
+    for k in range(2, 5):
+        np.testing.assert_allclose(out[k], srcs[0][k] + srcs[1][k] + srcs[2][k], atol=1e-6)
 
 # --- Envelope -------------------------------------------------------------------------
 
@@ -447,9 +794,9 @@ def test_block_budget_for_a_demo_sized_patch():
     pad.outputs["frames"].subscribe(4, pad_st.inputs["frames"].dispatch)
     noise.outputs["frames"].subscribe(5, filt.inputs["frames"].dispatch)
     filt.outputs["frames"].subscribe(6, pan.inputs["frames"].dispatch)
-    pad_st.outputs["frames"].subscribe(7, mixer.inputs["in0"].dispatch)
-    pan.outputs["frames"].subscribe(8, mixer.inputs["in1"].dispatch)
-    pv.outputs["frames"].subscribe(9, mixer.inputs["in2"].dispatch)
+    pad_st.outputs["frames"].subscribe(7, lambda v: mixer.inputs["in"].receive_value_with_index(0, v))
+    pan.outputs["frames"].subscribe(8, lambda v: mixer.inputs["in"].receive_value_with_index(1, v))
+    pv.outputs["frames"].subscribe(9, lambda v: mixer.inputs["in"].receive_value_with_index(2, v))
     mixer.outputs["frames"].subscribe(10, rv.inputs["frames"].dispatch)
     rv.outputs["frames"].subscribe(11, clip.inputs["frames"].dispatch)
     final = collect(clip.outputs["frames"])
@@ -464,3 +811,27 @@ def test_block_budget_for_a_demo_sized_patch():
     per_block = (time.perf_counter() - start) / 20
     assert len(final) == 21 and final[-1].shape == (BLOCK, 2)
     assert per_block < 0.025, f"{per_block * 1000:.1f} ms per 50 ms block"
+
+
+def test_mod_filter_sends_the_shared_zeros_once_quiet_and_its_state_has_died_out():
+    from audio_nodes.dsp._common import silence
+
+    filt = ModFilterNode("f")
+    filt.set_properties({"cutoff": 30.0, "glide": 0.0, "channels": 2})
+    out = collect(filt.outputs["frames"])
+    filt.inputs["frames"].dispatch([silence(BLOCK, 2)])
+    assert out[-1].strides[0] == 0 and out[-1].shape == (BLOCK, 2) and not out[-1].any()
+    hit = np.zeros((BLOCK, 2), np.float32)
+    hit[0] = 1.0
+    filt.inputs["frames"].dispatch([hit])
+    first = out[-1].copy()
+    filt.inputs["frames"].dispatch([silence(BLOCK, 2)])
+    assert out[-1].strides[0] != 0 and np.abs(out[-1]).max() > 0  # the low filter still rings
+    for _ in range(4000):
+        filt.inputs["frames"].dispatch([silence(BLOCK, 2)])
+        if out[-1].strides[0] == 0:
+            break
+    else:
+        raise AssertionError("the filter never went quiet")
+    filt.inputs["frames"].dispatch([hit])
+    np.testing.assert_allclose(out[-1], first, atol=1e-6)  # as from a fresh start

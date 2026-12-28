@@ -166,6 +166,48 @@ def test_state_guard_play_when_not_stopped():
     assert node._cmd_queue.empty()
 
 
+def test_play_while_idle_is_sent_once_the_stream_is_ready():
+    """A play that comes while the stream is being created starts it once ready (one PLAY)."""
+    node = AudioDevicePlayStreamNode("test")
+    node._state = "idle"
+    node._on_input_play([np.array([1], dtype=np.float32)])
+    node._on_input_play([np.array([1], dtype=np.float32)])
+    assert node._cmd_queue.empty()
+
+    node._notify_state("stopped")
+    cmd, _ = node._cmd_queue.get_nowait()
+    assert cmd == node._CMD_PLAY
+    assert node._cmd_queue.empty()
+
+    node._notify_state("stopped")  # later stops do not replay
+    assert node._cmd_queue.empty()
+
+
+def test_stop_or_error_while_idle_drops_the_waiting_play():
+    """Stop, or a failed stream creation, cancels the play kept while idle."""
+    for cancel in ("stop", "error"):
+        node = AudioDevicePlayStreamNode("test")
+        node._state = "idle"
+        node._on_input_play([np.array([1], dtype=np.float32)])
+        if cancel == "stop":
+            node._on_input_stop([np.array([1], dtype=np.float32)])
+        else:
+            node._notify_state("error")
+            node._state = "idle"  # stream re-created later (set_properties)
+        node._notify_state("stopped")
+        assert node._cmd_queue.empty()
+
+
+def test_play_right_after_activation_reaches_playing(mock_sd):
+    """The one-shot primed trigger right after the graph loads is not lost."""
+    node, loop = _setup_node(mock_sd)
+    node._on_input_play([np.array([True])])  # before the worker reports "stopped"
+    _wait_for_state(node, "playing")
+
+    node.finalize()
+    _shutdown_loop(loop)
+
+
 def test_play_idempotent_while_playing():
     """Play while playing/starting is a silent no-op (level-driven play)."""
     node = AudioDevicePlayStreamNode("test")

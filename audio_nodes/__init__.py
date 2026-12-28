@@ -32,11 +32,12 @@ def register_portable_nodes(registry: NodeRegistry):
 def register_nodes(registry: NodeRegistry):
     """Register all audio nodes, including device playback and file streaming."""
     from .audio_device_nodes import (
+        AudioDevicePlayFileNode,
         AudioDevicePlayStreamNode,
         AudioQueryDeviceNode,
-        AudioDevicePlayFileNode,
     )
     from .audio_file_stream_nodes import AudioFileStreamNode
+    from .audio_file_write_node import AudioFileWriteNode
 
     logger.info("Registering audio-nodes plugin")
     register_portable_nodes(registry)
@@ -44,6 +45,7 @@ def register_nodes(registry: NodeRegistry):
     registry.register_node("AudioDevicePlayFile", AudioDevicePlayFileNode)
     registry.register_node("AudioDevicePlayStream", AudioDevicePlayStreamNode)
     registry.register_node("AudioFileStream", AudioFileStreamNode)
+    registry.register_node("AudioFileWrite", AudioFileWriteNode)
 
 
 async def finalize():

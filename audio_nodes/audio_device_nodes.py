@@ -991,6 +991,7 @@ class AudioDevicePlayStreamNode(BaseNode):
 
         # State (read/written only on main thread)
         self._state = "idle"
+        self._play_pending = False
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._worker_thread: threading.Thread | None = None
         self._cmd_queue: queue.Queue = queue.Queue()
@@ -1142,12 +1143,22 @@ class AudioDevicePlayStreamNode(BaseNode):
             self._cmd_queue.put((self._CMD_CREATE_STREAM, self._stream_params()))
             self._cmd_queue.put((self._CMD_PLAY, None))
             return
+        if self._state == "idle":
+            # The stream is still being created. A one-shot trigger (AudioClock's
+            # primed right after the graph loads) would be lost, so keep one play
+            # and send it when the stream is ready (_notify_state "stopped").
+            self._play_pending = True
+            return
         if self._state != "stopped":
-            return  # "idle": stream creation in progress; a later play will land
+            return
+        self._enqueue_play()
+
+    def _enqueue_play(self):
         self._buffer_low_event.clear()
         self._cmd_queue.put((self._CMD_PLAY, None))
 
     def _on_input_stop(self, values: list[PortValue]):
+        self._play_pending = False
         if self._state not in ("playing", "starting"):
             return
         self._cmd_queue.put((self._CMD_STOP, None))
@@ -1159,6 +1170,11 @@ class AudioDevicePlayStreamNode(BaseNode):
         self._output_state.dispatch([np.array([new_state])])
         if self.parent_graph is not None:
             self.parent_graph.flush_outputs()
+        if new_state == "error":
+            self._play_pending = False
+        elif new_state == "stopped" and self._play_pending:
+            self._play_pending = False
+            self._enqueue_play()
 
     def _notify_state_threadsafe(self, new_state: str):
         if self._main_loop is not None:

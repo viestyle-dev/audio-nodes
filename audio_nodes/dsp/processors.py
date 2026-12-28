@@ -13,7 +13,13 @@ import numpy as np
 from scipy.signal import lfilter
 
 from nonoha_core.data_type import PropertyDataType
-from nonoha_core.node import BaseNode, NodeDoc, PropertyDescription, replace_node_output_port
+from nonoha_core.node import (
+    BaseNode,
+    NodeDoc,
+    PropertyDescription,
+    replace_node_input_port,
+    replace_node_output_port,
+)
 from nonoha_core.port import PortValue, StaticTypeInputPort, StaticTypeOutputPort
 
 from ._common import (
@@ -26,6 +32,7 @@ from ._common import (
     apply_numeric,
     frames_type,
     last_value,
+    silence,
     steps,
 )
 
@@ -35,6 +42,7 @@ _CHANNELS_PROPERTY: PropertyDescription = {"description": "Channel count of the 
 
 _FILTER_MODES = ("lowpass", "highpass", "bandpass")
 _SUBBLOCK = 128  # cutoff is re-evaluated this often within a block
+_QUIET_STATE = 1e-20  # a filter state below this (-400 dB) counts as died out
 
 
 def _biquads(mode: str, fc: np.ndarray, q: np.ndarray, sr: float) -> tuple[np.ndarray, np.ndarray]:
@@ -121,6 +129,11 @@ class ModFilterNode(ChannelsNode):
         zi = self._zi
         if zi is None:  # reset when the channel count changes
             zi = np.zeros((2, ch))
+        if np.abs(zi).max() < _QUIET_STATE and not x.any():
+            # Zeros in and the state has died out: zeros out, the shared ones (as a quiet node sends)
+            self._zi = np.zeros((2, ch))
+            self._out.dispatch([silence(n, ch)])
+            return
         nyquist_guard = sr * 0.45
         # lfilter returns (y, zf) when zi is given; the stubs type it as a union.
         if cutoff[0] == cutoff[-1] and q[0] == q[-1]:
@@ -219,20 +232,39 @@ class PannerNode(BaseNode):
 
 
 class MixerNode(BaseNode):
-    """Sum N inputs once every input has delivered (order independent)."""
+    """Sums the values of its one input port ``in``: one value slot per source.
+
+    The port fires as every nonoha port does: when the slot with the dispatch
+    flag arrives and every slot holds a value of this round. By default the
+    flag is on the last slot, so the sources are driven in order (a
+    ``Sequence``) and the source of the last slot is the last one run. Nothing
+    is kept between rounds: a value is valid during its dispatch only.
+    """
 
     @classmethod
     def describe(cls, properties=None):
-        count = int((properties or {}).get("inputs", cls.PROPERTIES["inputs"].get("default_value", 4)))
         return NodeDoc(
             description=(
-                "Sums in0..in{N-1}. Waits until every input has delivered "
-                "audio for the block, so the result does not depend on the "
-                "order in which upstream branches run. All inputs must be "
-                "connected."
+                "Sums the audio of its sources: connect each source to a value "
+                "of the input in (in.0, in.1, ...; `inputs` sets how many). "
+                "The input fires when the value with the dispatch flag arrives "
+                "(by default the last one): drive the sources in order with a "
+                "Sequence so that the flagged source is run last. Every value "
+                "must be connected; a quiet source sends zero frames (as a "
+                "Zeros node sends), skipped. A value whose edge is removed "
+                "holds the input until it is connected again or `inputs` is "
+                "made smaller. To take a source out while the others play, "
+                "connect an EmptyValue (value_type f32[channels]) in its place "
+                "first: it sends no frames once, skipped every block. The "
+                "flagged value fires the input, so to free that one connect a "
+                "Zeros (value_type f32[channels]) whose dispatch comes from the "
+                "clock, or move the flag."
             ),
             category="Audio",
-            inputs={f"in{i}": f"Audio frames input {i}" for i in range(max(1, min(16, count)))},
+            inputs={
+                "in": "Audio frames, one value per source (the dispatch flag on the source run last)",
+                "gain": "Output gain (linear); replaces the gain property from the next block",
+            },
             outputs={"frames": "Sum of the inputs x gain"},
         )
 
@@ -245,81 +277,83 @@ class MixerNode(BaseNode):
     def __init__(self, name: str):
         super().__init__(name, "Mixer")
         self._channels = int(self.properties["channels"])
+        self._zero_frame = bytes(4 * self._channels)  # one f32 frame of zeros, as bytes
         self._gain = float(self.properties["gain"])
-        # Inputs of the current block. They are referenced, not copied: every
-        # branch is driven by the same clock dispatch, so upstream nodes do
-        # not produce the next block before this one is mixed.
-        self._pending: list[np.ndarray | None] = []
-        self._filled = 0
         self._out = add_output(self, "frames", frames_type(self._channels))
-        self._resize_inputs(int(self.properties["inputs"]))
+        self._in = self._make_input(max(1, min(16, int(self.properties["inputs"]))))
+        self._in.subscribe(id(self), self._on_input)
+        self.inputs["in"] = self._in
+        add_input(self, "gain", F32, self._on_gain)
 
-    def _make_input(self, i: int) -> StaticTypeInputPort:
-        port = StaticTypeInputPort(f"in{i}", [frames_type(self._channels)])
-        port.subscribe(id(self), lambda v, i=i: self._on_input(i, v))
+    def _make_input(self, count: int) -> StaticTypeInputPort:
+        port = StaticTypeInputPort(
+            "in", [frames_type(self._channels)] * count, [f"source {i}" for i in range(count)]
+        )
+        port.dispatch_flags = [False] * (count - 1) + [True]  # the source run last
         return port
 
-    def _resize_inputs(self, count: int):
-        count = max(1, min(16, count))
-        current = len(self._pending)
-        for i in range(count, current):
-            name = f"in{i}"
-            if self.parent_graph is not None:
-                self.parent_graph.disconnect_all_from_node_input(self.name, name)
-            del self.inputs[name]
-        for i in range(current, count):
-            self.inputs[f"in{i}"] = self._make_input(i)
-        self._pending = [None] * count
-        self._filled = 0
-        self.properties["inputs"] = count
+    def _replace_input(self, count: int):
+        new = self._make_input(count)
+        replace_node_input_port(self, self._in, new, self._on_input)
+        self._in = new
 
-    def _on_input(self, i: int, values: list[PortValue]):
-        pending = self._pending
-        prev = pending[i]
-        if prev is None:
-            pending[i] = values[0]
-            self._filled += 1
-        else:  # a second block before the others: keep it contiguous
-            pending[i] = np.concatenate((prev, values[0]))
-        if self._filled < len(pending):
-            return
-
-        # Every slot is filled here (_filled == len), so no element is None.
-        ready: list[np.ndarray] = pending  # type: ignore
-        n = min([len(p) for p in ready])
-        mix = np.array(ready[0][:n], dtype=np.float32)  # copy of the first input
-        for p in ready[1:]:
-            mix += p[:n]
-        filled = 0
-        for k, p in enumerate(ready):
-            if len(p) > n:
-                pending[k] = p[n:]
-                filled += 1
+    def _on_input(self, values: list[PortValue]):
+        # The sum broadcasts as np.add does: a value of one frame, (1, channels),
+        # adds to every frame. A value whose one frame is zero (one row, or one
+        # row broadcast with stride 0) adds nothing: it is skipped after
+        # comparing the bytes of that one frame (`channels` numbers, about
+        # 30 ns; `any()` takes about 350 ns, nearly as long as adding a block),
+        # whatever the length of the block. The Mixer keeps no length: the
+        # length is that of the values that arrive.
+        # A value of no frames (an EmptyValue) is skipped too. When every value
+        # is quiet, the zeros with the most frames go on, so the nodes after
+        # (the reverb's tail, the output) still get the block's length.
+        zero_frame = self._zero_frame
+        mix: np.ndarray | None = None
+        for p in values:
+            n = len(p)
+            if n == 0 or ((n == 1 or p.strides[0] == 0) and p[0].tobytes() == zero_frame):
+                continue
+            if mix is None:
+                mix = np.array(p, dtype=np.float32)  # a copy: the value is valid during its dispatch only
+            elif n == 1 or n == len(mix):
+                mix += p
             else:
-                pending[k] = None
-        self._filled = filled
+                mix = mix + p  # the first was one frame: the sum takes this one's length
+        if mix is None:
+            # All quiet: zeros of the block's length, as they arrived. The last
+            # value (the flagged source by default) mostly has them; an empty
+            # value or one zero row there makes the Mixer look for the longest.
+            quiet = values[-1]
+            if len(quiet) <= 1:
+                quiet = max(values, key=len)
+            self._out.dispatch([quiet])
+            return
         if self._gain != 1.0:
             mix *= np.float32(self._gain)
         self._out.dispatch([mix])
+
+    def _on_gain(self, values: list[PortValue]):
+        self.properties["gain"] = self._gain = float(last_value(values))
 
     def set_properties(self, properties: dict[str, PropertyDataType]):
         if "gain" in properties:
             self.properties["gain"] = self._gain = float(properties["gain"])
         channels = int(properties.get("channels", self._channels))
+        count = max(1, min(16, int(properties.get("inputs", self.properties["inputs"]))))
         if channels != self._channels:
-            # Frames ports of every input change type: drop them all and
-            # let _resize_inputs recreate them.
-            for i in range(len(self._pending)):
-                if self.parent_graph is not None:
-                    self.parent_graph.disconnect_all_from_node_input(self.name, f"in{i}")
-                self.inputs.pop(f"in{i}", None)
             self._channels = channels
+            self._zero_frame = bytes(4 * channels)
             self.properties["channels"] = channels
-            self._pending = []
             new_out = StaticTypeOutputPort("frames", [frames_type(channels)])
             replace_node_output_port(self, self._out, new_out)
             self._out = new_out
-        self._resize_inputs(int(properties.get("inputs", self.properties["inputs"])))
+            self._replace_input(count)
+        elif count != len(self._in.value_type_list):
+            # The edges into the values kept stay; one into a value that goes
+            # is kept as an invalid edge (it delivers again if the value is back).
+            self._replace_input(count)
+        self.properties["inputs"] = count
         if self.parent_graph is not None:
             self.parent_graph.notify_node_updated(self)
 

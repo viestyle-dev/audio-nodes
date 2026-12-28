@@ -1,7 +1,7 @@
 [project]
 name = "audio-nodes"
-version = "1.2.0"
-description = "A nonoha-engine plugin for audio: device playback and file streaming, plus block-based synthesis (demand-driven clock, oscillators, noise, filters, panning, mixing, envelopes, polyphonic voices, reverb)."
+version = "2.0.0"
+description = "A nonoha-engine plugin for audio: device playback, file streaming and file writing, plus block-based synthesis (demand-driven clock, oscillators, noise, filters, panning, mixing, envelopes, polyphonic voices, reverb)."
 readme = "README.md"
 authors = [{name = "VIE Inc."}]
 license = "Apache-2.0"
@@ -24,7 +24,7 @@ Issues     = "https://github.com/viestyle-dev/audio-nodes/issues"
 [dependency-groups]
 dev = [
     "pytest>=8.0",
-    "nonoha-core @ git+https://github.com/viestyle-dev/nonoha-core.git@v1.0.0",
+    "nonoha-core @ git+https://github.com/viestyle-dev/nonoha-core.git@7763cd3bff731cc815782334ee6f3b137884af0d",
 ]
 
 [tool.pytest.ini_options]
