@@ -30,6 +30,17 @@ def test_convolver_matches_linear_convolution_for_any_block_lengths(blocks):
     np.testing.assert_allclose(got, want, atol=1e-9)
 
 
+def test_convolver_with_long_partitions_and_many_of_them_matches_linear_convolution():
+    """2048-sample partitions under 50 ms blocks, a 1.5 s response (36 partitions): the tail summed over the delay line."""
+    rng = np.random.default_rng(2)
+    ir = rng.standard_normal((72000, 2)) * np.exp(-np.arange(72000) / 15000.0)[:, None]
+    x = rng.standard_normal(2400 * 40)
+    conv = PartitionedConvolver(ir, partition=2048)
+    got = np.concatenate([conv.process(x[i : i + 2400]) for i in range(0, len(x), 2400)])
+    want = np.stack([fftconvolve(x, ir[:, c])[: len(x)] for c in range(2)], axis=1)
+    np.testing.assert_allclose(got, want, atol=1e-9 * np.abs(want).max())
+
+
 def test_convolver_adds_no_latency():
     ir = np.zeros((300, 1))
     ir[0, 0] = 1.0

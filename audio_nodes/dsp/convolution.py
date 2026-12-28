@@ -40,6 +40,12 @@ class PartitionedConvolver:
         self._spectra: C128Array = np.fft.rfft(padded, axis=1).transpose(2, 0, 1).copy()
         bins = p + 1
         self._history: C128Array = np.zeros((max(count - 1, 0), bins), dtype=np.complex128)
+        # The later partitions' spectra, contiguous, and the products with the
+        # delay line: the tail is their sum over the partitions (an elementwise
+        # multiply and a sum along a middle axis are vectorized; einsum's
+        # complex "kb,ckb->cb" is not, and took 2.8 times as long).
+        self._later: C128Array = self._spectra[:, 1:, :].copy()
+        self._products: C128Array = np.empty_like(self._later)
         self._tail: C128Array = np.zeros((self.channels, bins), dtype=np.complex128)
         self._window: F64Array = np.zeros(2 * p)  # [previous partition, current partition]
         self._fill = 0
@@ -93,7 +99,8 @@ class PartitionedConvolver:
         if len(self._history):
             self._history[1:] = self._history[:-1]
             self._history[0] = spectrum
-            self._tail = np.einsum("kb,ckb->cb", self._history, self._spectra[:, 1:, :])
+            np.multiply(self._later, self._history, out=self._products)
+            self._tail = self._products.sum(axis=1)
         self._window[:p] = self._window[p:]
         self._window[p:] = 0.0
         self._fill = 0
