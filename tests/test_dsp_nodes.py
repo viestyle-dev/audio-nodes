@@ -792,3 +792,27 @@ def test_block_budget_for_a_demo_sized_patch():
     per_block = (time.perf_counter() - start) / 20
     assert len(final) == 21 and final[-1].shape == (BLOCK, 2)
     assert per_block < 0.025, f"{per_block * 1000:.1f} ms per 50 ms block"
+
+
+def test_mod_filter_sends_the_shared_zeros_once_quiet_and_its_state_has_died_out():
+    from audio_nodes.dsp._common import silence
+
+    filt = ModFilterNode("f")
+    filt.set_properties({"cutoff": 30.0, "glide": 0.0, "channels": 2})
+    out = collect(filt.outputs["frames"])
+    filt.inputs["frames"].dispatch([silence(BLOCK, 2)])
+    assert out[-1].strides[0] == 0 and out[-1].shape == (BLOCK, 2) and not out[-1].any()
+    hit = np.zeros((BLOCK, 2), np.float32)
+    hit[0] = 1.0
+    filt.inputs["frames"].dispatch([hit])
+    first = out[-1].copy()
+    filt.inputs["frames"].dispatch([silence(BLOCK, 2)])
+    assert out[-1].strides[0] != 0 and np.abs(out[-1]).max() > 0  # the low filter still rings
+    for _ in range(4000):
+        filt.inputs["frames"].dispatch([silence(BLOCK, 2)])
+        if out[-1].strides[0] == 0:
+            break
+    else:
+        raise AssertionError("the filter never went quiet")
+    filt.inputs["frames"].dispatch([hit])
+    np.testing.assert_allclose(out[-1], first, atol=1e-6)  # as from a fresh start

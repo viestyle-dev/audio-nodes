@@ -33,6 +33,7 @@ from ._common import (
     add_output,
     apply_numeric,
     frames_type,
+    silence,
 )
 from .convolution import PartitionedConvolver
 
@@ -211,6 +212,10 @@ class RoomReverbNode(BaseNode):
     def _on_frames(self, values: list[PortValue]):
         x = values[0]
         if len(x) == 0:
+            return
+        if not x.any() and self._conv.skip(len(x)):
+            # Zeros came in and the tail has died out: send the shared zeros
+            self._out.dispatch([silence(len(x), 2)])
             return
         self._out.dispatch([self._conv.process(x[:, 0].astype(np.float64)).astype(np.float32)])
 

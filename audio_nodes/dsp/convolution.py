@@ -43,10 +43,34 @@ class PartitionedConvolver:
         self._tail: C128Array = np.zeros((self.channels, bins), dtype=np.complex128)
         self._window: F64Array = np.zeros(2 * p)  # [previous partition, current partition]
         self._fill = 0
+        # Zero input samples since the last non-zero one. A non-zero sample
+        # stays in the window for two partitions and in the delay line for
+        # count - 1 more, so after (count + 2) partitions of zeros every array
+        # of the state is exactly zero (the FFT of zeros is zeros).
+        self._zero_run = 0
+        self._settle = (count + 2) * p
+
+    @property
+    def settled(self) -> bool:
+        """True when the state is all zeros: zero input gives exactly zero output."""
+        return self._zero_run >= self._settle
+
+    def skip(self, n: int) -> bool:
+        """Take ``n`` zero samples without computing, if the state is settled.
+
+        Returns True (the ``n`` output samples are zeros) when it is; otherwise
+        it does nothing and returns False, and the caller runs ``process``.
+        """
+        if not self.settled:
+            return False
+        self._fill = (self._fill + n) % self.partition  # the window holds zeros wherever it is filled to
+        return True
 
     def process(self, x: F64Array) -> F64Array:
         """Return the next ``len(x)`` output samples, shape (len(x), channels)."""
         p = self.partition
+        hot = np.flatnonzero(x)
+        self._zero_run = self._zero_run + len(x) if len(hot) == 0 else len(x) - 1 - int(hot[-1])
         out = np.empty((len(x), self.channels))
         pos = 0
         while pos < len(x):

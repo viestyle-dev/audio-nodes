@@ -32,6 +32,7 @@ from ._common import (
     apply_numeric,
     frames_type,
     last_value,
+    silence,
     steps,
 )
 
@@ -41,6 +42,7 @@ _CHANNELS_PROPERTY: PropertyDescription = {"description": "Channel count of the 
 
 _FILTER_MODES = ("lowpass", "highpass", "bandpass")
 _SUBBLOCK = 128  # cutoff is re-evaluated this often within a block
+_QUIET_STATE = 1e-20  # a filter state below this (-400 dB) counts as died out
 
 
 def _biquads(mode: str, fc: np.ndarray, q: np.ndarray, sr: float) -> tuple[np.ndarray, np.ndarray]:
@@ -127,6 +129,11 @@ class ModFilterNode(ChannelsNode):
         zi = self._zi
         if zi is None:  # reset when the channel count changes
             zi = np.zeros((2, ch))
+        if np.abs(zi).max() < _QUIET_STATE and not x.any():
+            # Zeros in and the state has died out: zeros out, the shared ones (as a quiet node sends)
+            self._zi = np.zeros((2, ch))
+            self._out.dispatch([silence(n, ch)])
+            return
         nyquist_guard = sr * 0.45
         # lfilter returns (y, zf) when zi is given; the stubs type it as a union.
         if cutoff[0] == cutoff[-1] and q[0] == q[-1]:

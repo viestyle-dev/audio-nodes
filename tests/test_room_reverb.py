@@ -149,3 +149,52 @@ def test_a_50_ms_block_takes_under_10_percent_of_real_time():
         node.inputs["frames"].dispatch([x])
         times.append(time.perf_counter() - t)
     assert float(np.median(times)) < 0.005
+
+
+def test_convolver_skips_zeros_only_once_its_tail_has_died_out():
+    """skip() refuses while the tail rings, then takes zeros; the output is the linear convolution throughout."""
+    rng = np.random.default_rng(3)
+    ir = rng.standard_normal((1000, 2))
+    blocks = [300, 0, 700, 2400, 2400, 2400, 1, 999, 300, 2400]
+    x = np.zeros(sum(blocks))
+    x[:300] = rng.standard_normal(300)
+    x[-10] = 1.0  # sound again after the skipped zeros
+    conv = PartitionedConvolver(ir, partition=256)
+    out, skipped, pos = [], [], 0
+    for n in blocks:
+        part = x[pos : pos + n]
+        if n and not part.any() and conv.skip(n):
+            out.append(np.zeros((n, 2)))
+            skipped.append(pos)
+        else:
+            out.append(conv.process(part))
+        pos += n
+    want = np.stack([fftconvolve(x, ir[:, c])[: len(x)] for c in range(2)], axis=1)
+    np.testing.assert_allclose(np.concatenate(out), want, atol=1e-9)
+    assert skipped and skipped[0] >= 300 + (4 + 2) * 256 - 256  # not before the tail of 1000 samples has passed
+    assert not conv.settled
+
+
+def _reverb_out(node: RoomReverbNode, x: np.ndarray) -> np.ndarray:
+    got: list[np.ndarray] = []
+    node.outputs["frames"].subscribe(1, lambda v: got.append(v[0]))  # the same key replaces the last one
+    node.inputs["frames"].dispatch([x])
+    return got[0]
+
+
+def test_room_reverb_sends_the_shared_zeros_when_quiet_and_its_tail_is_gone():
+    from audio_nodes.dsp._common import silence
+
+    node = RoomReverbNode("r")
+    node.set_properties({"partition": 256})
+    hit = np.zeros((2400, 1), np.float32)
+    hit[0] = 1.0
+    first = _reverb_out(node, hit)
+    assert np.abs(first).max() > 0
+    ringing = _reverb_out(node, silence(2400, 1))
+    assert ringing.strides[0] != 0 and np.abs(ringing).max() > 0  # the tail still rings
+    outs = [_reverb_out(node, silence(2400, 1)) for _ in range(40)]
+    assert outs[-1].strides[0] == 0 and not outs[-1].any() and outs[-1].shape == (2400, 2)
+    assert all(not o.any() for o in outs if o.strides[0] == 0)
+    again = _reverb_out(node, hit)
+    np.testing.assert_allclose(again, first, atol=1e-6)  # it plays again as from a fresh start
