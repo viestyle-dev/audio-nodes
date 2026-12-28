@@ -35,7 +35,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "nonoha-core", git = "https://github.com/viestyle-dev/nonoha-core.git?rev=00ed1b826026aadbaaca11d633da18d95cff86b3" },
+    { name = "nonoha-core", git = "https://github.com/viestyle-dev/nonoha-core.git?rev=f9268e6d8752c425e133af93aa9af2e0627d55a6" },
     { name = "pytest", specifier = ">=8.0" },
 ]
 
@@ -158,7 +158,7 @@ wheels = [
 [[package]]
 name = "nonoha-core"
 version = "1.4.0"
-source = { git = "https://github.com/viestyle-dev/nonoha-core.git?rev=00ed1b826026aadbaaca11d633da18d95cff86b3#00ed1b826026aadbaaca11d633da18d95cff86b3" }
+source = { git = "https://github.com/viestyle-dev/nonoha-core.git?rev=f9268e6d8752c425e133af93aa9af2e0627d55a6#f9268e6d8752c425e133af93aa9af2e0627d55a6" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },

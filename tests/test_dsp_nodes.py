@@ -484,6 +484,25 @@ def test_mixer_skips_the_one_zero_row_zeros_sends_at_activation():
     assert out[0] is not a  # a copy: the value is valid during its dispatch only
 
 
+def test_mixer_skips_what_an_activated_zeros_node_sends():
+    """A real Zeros node, activated (nonoha-core dispatch_on_init), feeds the Mixer its one zero row: skipped."""
+    zeros = ZerosNode("z")
+    zeros.set_properties({"value_type": "f32[2]"})
+    got = collect(zeros.outputs["zeros"])
+    zeros._do_activate()  # pyright: ignore[reportPrivateUsage] -- the engine's activation step, as core's own tests do
+    assert len(got) == 1 and got[0].shape == (1, 2) and not got[0].any() and not got[0].flags.writeable
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, got[0])
+    feed(mixer, 1, a)
+    np.testing.assert_array_equal(out[0], a)
+    feed(mixer, 0, got[0])
+    feed(mixer, 1, got[0])
+    assert out[1].shape == (1, 2) and not out[1].any()  # all quiet: the zeros pass on
+
+
 def test_mixer_with_empty_and_zeros_only_sends_the_zeros_with_frames():
     """All quiet, one of them empty: the Mixer sends the zeros that have the block's frames, not the empty value."""
     mixer = MixerNode("m")
