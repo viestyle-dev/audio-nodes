@@ -10,7 +10,7 @@ import pytest
 
 from nonoha_core._testing import assert_all_ports_documented
 from nonoha_core.node_registry import NodeRegistry
-from nonoha_core.nodes.value_nodes import ZerosNode
+from nonoha_core.nodes.value_nodes import EmptyValueNode, ZerosNode
 
 import audio_nodes
 from audio_nodes.dsp import NODES
@@ -456,6 +456,84 @@ def test_zeros_in_place_of_a_source_keeps_the_mixer_firing_in_step():
     for k in range(1, 4):
         np.testing.assert_allclose(out[k], s1[k] + s2[k], atol=1e-6)  # the others, in step
 
+
+
+def test_mixer_skips_a_value_of_no_frames():
+    """An EmptyValue's value (0, channels) adds nothing: the sum is the others, with their length."""
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, np.empty((0, 2), np.float32))
+    feed(mixer, 1, a)
+    assert out[0].shape == (5, 2)
+    np.testing.assert_array_equal(out[0], a)
+
+
+def test_mixer_skips_the_one_zero_row_zeros_sends_at_activation():
+    """Zeros sends one read-only zero row (1, channels) at activation (nonoha-core, dispatch_on_init); the Mixer skips it."""
+    row = np.zeros((1, 2), np.float32)
+    row.setflags(write=False)
+    a = np.full((5, 2), 0.25, np.float32)
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 2})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, row)
+    feed(mixer, 1, a)
+    np.testing.assert_array_equal(out[0], a)
+    assert out[0] is not a  # a copy: the value is valid during its dispatch only
+
+
+def test_mixer_with_empty_and_zeros_only_sends_the_zeros_with_frames():
+    """All quiet, one of them empty: the Mixer sends the zeros that have the block's frames, not the empty value."""
+    mixer = MixerNode("m")
+    mixer.set_properties({"inputs": 3})
+    out = collect(mixer.outputs["frames"])
+    feed(mixer, 0, np.empty((0, 2), np.float32))
+    feed(mixer, 1, np.zeros((1, 2), np.float32))
+    feed(mixer, 2, silence(BLOCK, 2))
+    assert len(out) == 1 and out[0].shape == (BLOCK, 2) and not out[0].any()
+
+
+def _swap_in_empty_value(graph, source: str, slot: int):
+    """Take a source out while it plays: connect an EmptyValue to its value first, then remove its edge."""
+    empty = EmptyValueNode("empty")
+    empty.set_properties({"value_type": "f32[1]"})
+    graph.add_node(empty)
+    graph.disconnect_nodes(source, "frames", "mix", f"in.{slot}")
+    graph.connect_nodes("empty", "value", "mix", f"in.{slot}")
+
+
+def test_empty_value_in_place_of_a_source_keeps_the_mixer_firing_in_step():
+    """The EmptyValue sends once; its slot has no flag, so the Mixer fires every block with the others alone."""
+    graph, mixer = _graph_with_sources(3)
+    out = collect(mixer.outputs["frames"])
+    s1, s2 = collect(graph.nodes["s1"].outputs["frames"]), collect(graph.nodes["s2"].outputs["frames"])
+    graph.inputs["time"].dispatch(clock_block())
+    _swap_in_empty_value(graph, "s0", 0)
+    for k in range(1, 5):
+        graph.inputs["time"].dispatch(clock_block(start=k * BLOCK))
+    assert len(out) == 5  # no block is lost, none is doubled
+    for k in range(1, 5):
+        assert out[k].shape == (BLOCK, 1)
+        np.testing.assert_allclose(out[k], s1[k] + s2[k], atol=1e-6)
+
+
+def test_a_source_put_back_after_an_empty_value_is_in_step():
+    """Putting the source back: its next block is added with the others' block of the same time."""
+    graph, mixer = _graph_with_sources(3)
+    out = collect(mixer.outputs["frames"])
+    srcs = [collect(graph.nodes[f"s{i}"].outputs["frames"]) for i in range(3)]
+    graph.inputs["time"].dispatch(clock_block())
+    _swap_in_empty_value(graph, "s0", 0)
+    graph.inputs["time"].dispatch(clock_block(start=BLOCK))
+    graph.disconnect_nodes("empty", "value", "mix", "in.0")
+    graph.connect_nodes("s0", "frames", "mix", "in.0")
+    for k in range(2, 5):
+        graph.inputs["time"].dispatch(clock_block(start=k * BLOCK))
+    assert len(out) == 5  # the reconnect fills in.0 (no flag) and fires nothing; one sum per block
+    for k in range(2, 5):
+        np.testing.assert_allclose(out[k], srcs[0][k] + srcs[1][k] + srcs[2][k], atol=1e-6)
 
 # --- Envelope -------------------------------------------------------------------------
 

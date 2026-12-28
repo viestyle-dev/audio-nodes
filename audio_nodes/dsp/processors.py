@@ -243,13 +243,15 @@ class MixerNode(BaseNode):
                 "The input fires when the value with the dispatch flag arrives "
                 "(by default the last one): drive the sources in order with a "
                 "Sequence so that the flagged source is run last. Every value "
-                "must be connected and sent every block; a quiet source sends "
-                "zero frames (as a Zeros node sends), added as any frames. "
-                "A value whose edge is "
-                "removed holds the input until it is connected again or "
-                "`inputs` is made smaller; to take a source out while the "
-                "others play, connect a Zeros (value_type f32[channels]) in "
-                "its place."
+                "must be connected; a quiet source sends zero frames (as a "
+                "Zeros node sends), skipped. A value whose edge is removed "
+                "holds the input until it is connected again or `inputs` is "
+                "made smaller. To take a source out while the others play, "
+                "connect an EmptyValue (value_type f32[channels]) in its place "
+                "first: it sends no frames once, skipped every block. The "
+                "flagged value fires the input, so to free that one connect a "
+                "Zeros (value_type f32[channels]) whose dispatch comes from the "
+                "clock, or move the flag."
             ),
             category="Audio",
             inputs={
@@ -296,6 +298,9 @@ class MixerNode(BaseNode):
         # 30 ns; `any()` takes about 350 ns, nearly as long as adding a block),
         # whatever the length of the block. The Mixer keeps no length: the
         # length is that of the values that arrive.
+        # A value of no frames (an EmptyValue) is skipped too. When every value
+        # is quiet, the zeros with the most frames go on, so the nodes after
+        # (the reverb's tail, the output) still get the block's length.
         zero_frame = self._zero_frame
         mix: np.ndarray | None = None
         for p in values:
@@ -309,7 +314,13 @@ class MixerNode(BaseNode):
             else:
                 mix = mix + p  # the first was one frame: the sum takes this one's length
         if mix is None:
-            self._out.dispatch([values[0]])  # all quiet: one of the zeros that arrived, as it is
+            # All quiet: zeros of the block's length, as they arrived. The last
+            # value (the flagged source by default) mostly has them; an empty
+            # value or one zero row there makes the Mixer look for the longest.
+            quiet = values[-1]
+            if len(quiet) <= 1:
+                quiet = max(values, key=len)
+            self._out.dispatch([quiet])
             return
         if self._gain != 1.0:
             mix *= np.float32(self._gain)
